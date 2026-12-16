@@ -438,6 +438,109 @@ struct SkyBox {
 	}
 };
 
+struct Plane {
+	glm::vec3 position;		// Position of the box
+	glm::vec3 scale;		// Size of the box in each axis
+	const char *texture;
+
+	GLfloat vertex_buffer_data[12] = {
+		-1.0f, -1.0f, -1.0f,
+		1.0f, -1.0f, -1.0f,
+		1.0f, -1.0f, 1.0f,
+		-1.0f, -1.0f, 1.0f,
+	};
+
+	GLfloat color_buffer_data[12] = {
+		0.03f, 0.04f, 0.09f,
+		0.03f, 0.04f, 0.09f,
+		0.03f, 0.04f, 0.09f,
+		0.03f, 0.04f, 0.09f
+	};
+
+	GLuint index_buffer_data[6] = { // 2 triangle faces for plane
+		0, 2, 1,
+		0, 3, 2
+	};
+
+	// OpenGL buffers
+	GLuint vertexArrayID;
+	GLuint vertexBufferID;
+	GLuint indexBufferID;
+	GLuint colorBufferID;
+
+	// Shader variable IDs
+	GLuint mvpMatrixID;
+	GLuint textureSamplerID;
+	GLuint programID;
+
+	void initialize(glm::vec3 position, glm::vec3 scale)
+	{
+		this->position = position;
+		this->scale = scale;
+
+		// Create a vertex array object
+		glGenVertexArrays(1, &vertexArrayID);
+		glBindVertexArray(vertexArrayID);
+
+		// Create a vertex buffer object to store the vertex data
+		glGenBuffers(1, &vertexBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(vertex_buffer_data), vertex_buffer_data, GL_STATIC_DRAW);
+
+		glGenBuffers(1, &colorBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, colorBufferID);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(color_buffer_data), color_buffer_data, GL_STATIC_DRAW);
+
+		glGenBuffers(1, &indexBufferID);
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
+		glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(index_buffer_data), index_buffer_data, GL_STATIC_DRAW);
+
+		programID = LoadShadersFromFile("../final_project/plane.vert", "../final_project/plane.frag");
+
+		mvpMatrixID = glGetUniformLocation(programID, "MVP");
+	}
+
+	void render(glm::mat4 cameraMatrix)
+	{
+		glUseProgram(programID);
+
+		glEnableVertexAttribArray(0);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
+		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, 0);
+
+		glEnableVertexAttribArray(1);
+		glBindBuffer(GL_ARRAY_BUFFER, colorBufferID);
+		glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, 0);
+
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
+
+		glm::mat4 modelMatrix = glm::mat4();
+		modelMatrix = glm::translate(modelMatrix, position);
+		modelMatrix = glm::scale(modelMatrix, scale);
+
+		glm::mat4 mvp = cameraMatrix * modelMatrix;
+		glUniformMatrix4fv(mvpMatrixID, 1, GL_FALSE, &mvp[0][0]);
+		glDrawElements(
+			GL_TRIANGLES,      // mode
+			6,    			   // number of indices
+			GL_UNSIGNED_INT,   // type
+			(void*)0           // element array buffer offset
+		);
+
+		glDisableVertexAttribArray(0);
+		glDisableVertexAttribArray(1);
+	}
+
+	void cleanup() {
+		glDeleteBuffers(1, &vertexBufferID);
+		glDeleteBuffers(1, &colorBufferID);
+		glDeleteBuffers(1, &indexBufferID);
+		glDeleteVertexArrays(1, &vertexArrayID);
+		glDeleteProgram(programID);
+	}
+
+};
+
 int main(void)
 {
 	// Initialise GLFW
@@ -489,6 +592,9 @@ int main(void)
 	SkyBox skybox;
 	skybox.initialize(glm::vec3(0.0f),glm::vec3(500.0f));
 
+	Plane ground;
+	ground.initialize(glm::vec3(0.0f),glm::vec3(1000.0f,1.0f,1000.0f));
+
 	// Camera setup
 	eye_center.x = lookat.x + viewDistance * cos(viewPolar) * cos(viewAzimuth);
 	eye_center.y = lookat.y + viewDistance * sin(viewPolar);
@@ -513,13 +619,14 @@ int main(void)
 		viewMatrix = glm::lookAt(eye_center, lookat, up);
 		glm::mat4 vp = projectionMatrix * viewMatrix;
 
-		// Render the building
-		//for (int i=0;i<buildings.size();i++) {
-		//	buildings[i].render(vp);
-		//}
 
-		skybox.position = eye_center;  // box follows the camera
+		skybox.position = eye_center;
+		ground.position = glm::vec3(floor(eye_center.x),0.0f,floor(eye_center.z));
+
 		skybox.render(vp);
+
+		ground.render(vp);
+
 
 		// Swap buffers
 		glfwSwapBuffers(window);
@@ -534,6 +641,7 @@ int main(void)
 	//}
 
 	skybox.cleanup();
+	//ground.cleanup();
 
 	// Close OpenGL window and terminate GLFW
 	glfwTerminate();
