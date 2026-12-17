@@ -31,15 +31,21 @@ static int windowWidth = 1024;
 static int windowHeight = 768;
 
 static void key_callback(GLFWwindow *window, int key, int scancode, int action, int mode);
+static void cursor_callback(GLFWwindow* window, double xpos, double ypos);
+static glm::vec3 getCameraDirection();
 
 static glm::vec3 eye_center;
 static glm::vec3 lookat;
 static glm::vec3 up(0, 1, 0);
 
 // view control
-static float viewAzimuth = -0.4f;
-static float viewPolar = 0.4f;
+static float viewAzimuth = -glm::half_pi<float>();
+static float viewPolar = 0.0f;
 static float viewDistance = 600.0f;
+
+static bool firstMouse;
+static float lastX;
+static float lastY;
 
 // lighting control
 const glm::vec3 wave500(0.0f, 255.0f, 146.0f);
@@ -1333,6 +1339,18 @@ struct MyBot {
 	}
 };
 
+static void updateCameraPosition()
+{
+	eye_center.x = lookat.x + viewDistance *
+		cos(viewPolar) * cos(viewAzimuth);
+
+	eye_center.y = lookat.y + viewDistance *
+		sin(viewPolar);
+
+	eye_center.z = lookat.z + viewDistance *
+		cos(viewPolar) * sin(viewAzimuth);
+}
+
 int main(void)
 {
 	// Initialise GLFW
@@ -1359,7 +1377,9 @@ int main(void)
 
 	// Ensure we can capture the escape key being pressed below
 	glfwSetInputMode(window, GLFW_STICKY_KEYS, GL_TRUE);
+	glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
 	glfwSetKeyCallback(window, key_callback);
+	glfwSetCursorPosCallback(window, cursor_callback);
 
 	// Load OpenGL functions, gladLoadGL returns the loaded version, 0 on error.
 	int version = gladLoadGL(glfwGetProcAddress);
@@ -1400,9 +1420,12 @@ int main(void)
 	stagMatrix = glm::scale(stagMatrix, glm::vec3(35.0f));
 
 	// Camera setup
-	eye_center.x = lookat.x + viewDistance * cos(viewPolar) * cos(viewAzimuth);
-	eye_center.y = lookat.y + viewDistance * sin(viewPolar);
-	eye_center.z = lookat.z + viewDistance * cos(viewPolar) * sin(viewAzimuth);
+	eye_center = glm::vec3(0.0f, 150.0f, 800.0f);
+
+	viewAzimuth = -glm::half_pi<float>();
+	viewPolar = 0.0f;
+
+	lookat = eye_center + getCameraDirection();
 
 	glm::mat4 viewMatrix, projectionMatrix;
 	glm::float32 FoV = 80.0f;
@@ -1503,6 +1526,19 @@ int main(void)
 	return 0;
 }
 
+
+static glm::vec3 getCameraDirection()
+{
+	glm::vec3 direction;
+
+	direction.x = cos(viewPolar) * cos(viewAzimuth);
+	direction.y = sin(viewPolar);
+	direction.z = cos(viewPolar) * sin(viewAzimuth);
+
+	return glm::normalize(direction);
+}
+
+
 // Is called whenever a key is pressed/released via GLFW
 void key_callback(GLFWwindow *window, int key, int scancode, int action, int mode)
 {
@@ -1516,58 +1552,97 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action, int mod
 		std::cout << "Reset." << std::endl;
 	}
 
-	if (key == GLFW_KEY_UP && (action == GLFW_REPEAT || action == GLFW_PRESS))
+	const float cameraSpeed = 10.0f;
+
+	glm::vec3 forward = getCameraDirection();
+
+	// Ground-plane forward movement
+	glm::vec3 horizontalForward = glm::normalize(
+		glm::vec3(forward.x, 0.0f, forward.z)
+	);
+
+	// Horizontal right direction
+	glm::vec3 right = glm::normalize(
+		glm::cross(horizontalForward, up)
+	);
+
+	// W - forwards
+	if (key == GLFW_KEY_W && (action == GLFW_REPEAT || action == GLFW_PRESS))
 	{
-		viewPolar -= 0.1f;
-		eye_center.y = lookat.y + viewDistance * sin(viewPolar);
+		eye_center += horizontalForward * cameraSpeed;
 	}
 
-	if (key == GLFW_KEY_DOWN && (action == GLFW_REPEAT || action == GLFW_PRESS))
+	// S - backwards
+	if (key == GLFW_KEY_S && (action == GLFW_REPEAT || action == GLFW_PRESS))
 	{
-		viewPolar += 0.1f;
-		eye_center.y = lookat.y + viewDistance * sin(viewPolar);
+		eye_center -= horizontalForward * cameraSpeed;
 	}
 
-	if (key == GLFW_KEY_LEFT && (action == GLFW_REPEAT || action == GLFW_PRESS))
+	// A - left
+	if (key == GLFW_KEY_A && (action == GLFW_REPEAT || action == GLFW_PRESS))
 	{
-		viewAzimuth -= 0.1f;
-		eye_center.x = lookat.x + viewDistance * cos(viewPolar) * cos(viewAzimuth);
-		eye_center.z = lookat.z + viewDistance * cos(viewPolar) * sin(viewAzimuth);
+		eye_center -= right * cameraSpeed;
 	}
 
-	if (key == GLFW_KEY_RIGHT && (action == GLFW_REPEAT || action == GLFW_PRESS))
+	// D - right
+	if (key == GLFW_KEY_D && (action == GLFW_REPEAT || action == GLFW_PRESS))
 	{
-		viewAzimuth += 0.1f;
-		eye_center.x = lookat.x + viewDistance * cos(viewPolar) * cos(viewAzimuth);
-		eye_center.z = lookat.z + viewDistance * cos(viewPolar) * sin(viewAzimuth);
+		eye_center += right * cameraSpeed;
 	}
+
+	lookat = eye_center + getCameraDirection();
 
 	// Light controls (from lab 3)
-	if (key == GLFW_KEY_W && (action == GLFW_REPEAT || action == GLFW_PRESS))
-		lightPosition.z -= 20.0f;
-
-	if (key == GLFW_KEY_S && (action == GLFW_REPEAT || action == GLFW_PRESS))
-		lightPosition.z += 20.0f;
-
-	if (key == GLFW_KEY_E && (action == GLFW_REPEAT || action == GLFW_PRESS))
-		lightIntensity *= 2.0f;
-
-	if (key == GLFW_KEY_Q && (action == GLFW_REPEAT || action == GLFW_PRESS))
-		lightIntensity *= 0.5f;
+	// if (key == GLFW_KEY_W && (action == GLFW_REPEAT || action == GLFW_PRESS))
+	// 	lightPosition.z -= 20.0f;
+	//
+	// if (key == GLFW_KEY_S && (action == GLFW_REPEAT || action == GLFW_PRESS))
+	// 	lightPosition.z += 20.0f;
+	//
+	// if (key == GLFW_KEY_E && (action == GLFW_REPEAT || action == GLFW_PRESS))
+	// 	lightIntensity *= 2.0f;
+	//
+	// if (key == GLFW_KEY_Q && (action == GLFW_REPEAT || action == GLFW_PRESS))
+	// 	lightIntensity *= 0.5f;
 
 	// Animation controls (from lab 4)
 	if (key == GLFW_KEY_SPACE && action == GLFW_PRESS)
 		playAnimation = !playAnimation;
-
-	if (key == GLFW_KEY_EQUAL && action == GLFW_PRESS)
-		playbackSpeed = std::min(playbackSpeed + 0.5f, 10.0f);
-
-	if (key == GLFW_KEY_MINUS && action == GLFW_PRESS)
-		playbackSpeed = std::max(playbackSpeed - 0.5f, 0.5f);
 
 	if (key == GLFW_KEY_N && action == GLFW_PRESS)
 		animationIndex++;
 
 	if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
 		glfwSetWindowShouldClose(window, GL_TRUE);
+}
+
+
+static void cursor_callback(GLFWwindow* window, double xpos, double ypos)
+{
+	if (firstMouse)
+	{
+		lastX = (float)xpos;
+		lastY = (float)ypos;
+		firstMouse = false;
+		return;
+	}
+
+	float xoffset = (float)xpos - lastX;
+	float yoffset = lastY - (float)ypos;
+
+	lastX = (float)xpos;
+	lastY = (float)ypos;
+
+	const float sensitivity = 0.002f;
+
+	viewAzimuth += xoffset * sensitivity;
+	viewPolar += yoffset * sensitivity;
+
+	viewPolar = glm::clamp(
+		viewPolar,
+		glm::radians(-89.0f),
+		glm::radians(89.0f)
+	);
+
+	lookat = eye_center + getCameraDirection();
 }
