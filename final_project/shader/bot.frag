@@ -5,7 +5,11 @@ in vec3 worldNormal;
 in vec4 lightSpacePos;
 in vec2 uv;
 
-uniform vec3 objectColor;
+uniform vec3 objectColor;          // extra tint, (1,1,1) = none
+
+uniform sampler2D textureSampler;  // texture unit 1 (glTF base colour)
+uniform vec4 baseColorFactor;      // glTF material baseColorFactor
+uniform float alphaCutoff;         // > 0 for MASK/BLEND materials
 
 uniform sampler2D shadowMap;
 uniform vec3 lightPosition;
@@ -57,5 +61,11 @@ vec3 shade(vec3 albedo, vec3 N, vec3 worldPos, vec4 lightSpacePos) {
 out vec3 finalColor;
 
 void main() {
-	finalColor = shade(objectColor, normalize(worldNormal), worldPosition, lightSpacePos);
+	vec4 texColor = texture(textureSampler, uv) * baseColorFactor;   // sRGB texture: already linear
+	if (texColor.a < alphaCutoff) discard;
+
+	vec3 N = normalize(worldNormal);
+	if (!gl_FrontFacing) N = -N;
+
+	finalColor = shade(texColor.rgb * objectColor, N, worldPosition, lightSpacePos);
 }
