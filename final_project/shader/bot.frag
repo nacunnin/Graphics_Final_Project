@@ -58,6 +58,26 @@ vec3 shade(vec3 albedo, vec3 N, vec3 worldPos, vec4 lightSpacePos) {
 	return pow(colour, vec3(1.0 / 2.2));                  // gamma
 }
 
+// ---- Fog: fade towards fogColor with distance from the camera, plus a low mist layer ----
+uniform vec3  cameraPos;
+uniform vec3  fogColor;
+uniform float fogStart;      // distance where the fade begins
+uniform float fogEnd;        // distance where it is fully opaque (keep <= (R - 1) * cellSize)
+uniform float mistAmount;    // 0 = no low mist
+uniform float mistFalloff;   // larger = thinner mist layer
+
+vec3 applyFog(vec3 colour, vec3 worldPos) {
+	float d = distance(worldPos, cameraPos);
+	float t = clamp((d - fogStart) / (fogEnd - fogStart), 0.0, 1.0);
+	float f = t * t * (3.0 - 2.0 * t);                                   // smooth S-curve gradient
+
+	// Mist hugs the ground and thins with height. The distance fog above is a floor
+	// (max), so tall objects still reach 100% fog at fogEnd and nothing pops in.
+	float mist = mistAmount * exp(-max(worldPos.y, 0.0) * mistFalloff) * clamp(d / fogEnd, 0.0, 1.0);
+
+	return mix(colour, fogColor, clamp(max(f, mist), 0.0, 1.0));
+}
+
 out vec3 finalColor;
 
 void main() {
@@ -68,4 +88,5 @@ void main() {
 	if (!gl_FrontFacing) N = -N;
 
 	finalColor = shade(texColor.rgb * objectColor, N, worldPosition, lightSpacePos);
+	finalColor = applyFog(finalColor, worldPosition);
 }

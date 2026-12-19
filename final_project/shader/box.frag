@@ -2,11 +2,11 @@
 
 in vec3 color;
 
-// TODO: To add UV input to this fragment shader
 in vec2 uv;
+in vec3 dir;
 
-// TODO: To add the texture sampler
 uniform sampler2D textureSampler;
+uniform vec3 fogColor;
 
 out vec3 finalColor;
 
@@ -14,6 +14,9 @@ void main()
 {
 	// finalColor = color;
 
-	// TODO: texture lookup.
-	finalColor = texture(textureSampler, uv).rgb;
+	vec3 sky = texture(textureSampler, uv).rgb;
+
+	// 0 at the horizon, 1 straight up. The sky fades into fogColor over the lowest ~17 degrees.
+	float h = normalize(dir).y;
+	finalColor = mix(fogColor, sky, smoothstep(0.0, 0.3, h));
 }

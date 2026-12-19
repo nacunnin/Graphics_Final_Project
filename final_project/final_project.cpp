@@ -65,10 +65,31 @@ static float depthFoV = 120.f;
 static float depthNear = 1.f;
 static float depthFar = 1000.f;
 
+// Fog. fogEnd must stay <= (R - 1) * cellSize so nothing pops in (R = cells loaded around the camera).
+// fogColor should match the sky texture's horizon colour (use an eyedropper on the PNG).
+// static glm::vec3 fogColor(0.23f, 0.23f, 0.39f);
+static glm::vec3 fogColor(0.23f, 0.21f, 0.33f);
+static float fogEnd = 900.0f;
+static float fogStartRatio = 0.3f;		// the fade starts at fogEnd * fogStartRatio
+static float mistAmount = 0.4f;			// 0 turns the low mist off
+static float mistFalloff = 0.004f;		// larger = thinner mist layer
+static bool fogEnabled = true;
+
+// Upload the fog settings to the program that is currently in use. Main pass only, not the shadow pass.
+static void setFog(GLuint program) {
+	float end = fogEnabled ? fogEnd : 1.0e9f;			// a huge end distance means no fog
+	glUniform3fv(glGetUniformLocation(program, "cameraPos"), 1, &eye_center[0]);
+	glUniform3fv(glGetUniformLocation(program, "fogColor"), 1, &fogColor[0]);
+	glUniform1f(glGetUniformLocation(program, "fogStart"), fogEnabled ? fogEnd * fogStartRatio : 0.0f);
+	glUniform1f(glGetUniformLocation(program, "fogEnd"), end);
+	glUniform1f(glGetUniformLocation(program, "mistAmount"), fogEnabled ? mistAmount : 0.0f);
+	glUniform1f(glGetUniformLocation(program, "mistFalloff"), mistFalloff);
+}
+
 // Animation (as in lab 4)
 static bool playAnimation = true;
 static float playbackSpeed = 1.0f;
-static int animationIndex = 0;
+static int animationIndex = 6;
 
 // The skinning shader has a fixed-size joint matrix array
 static const size_t kMaxJoints = 48;
@@ -411,7 +432,7 @@ struct SkyBox {
 
         // TODO: Load a texture
         // --------------------
-		textureID = LoadTextureSkyBox("../final_project/moon.png");
+		textureID = LoadTextureSkyBox("../final_project/sky.png");
 		std::cout << "Texture loaded, ID = " << textureID << '\n';
 
 		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
@@ -426,6 +447,7 @@ struct SkyBox {
 
 	void render(glm::mat4 cameraMatrix) {
 		glUseProgram(programID);
+		glUniform3fv(glGetUniformLocation(programID, "fogColor"), 1, &fogColor[0]);
 		glBindVertexArray(vertexArrayID);	// Model::drawMesh leaves VAO 0 bound, so always bind our own
 
 		glEnableVertexAttribArray(0);
@@ -577,10 +599,17 @@ struct Plane {
 	GLuint lightPositionID;
 	GLuint lightIntensityID;
 
-	void initialize(glm::vec3 position, glm::vec3 scale)
+	// Ground texture
+	GLuint textureID = 0;
+	GLuint textureSamplerID;
+	GLuint texScaleID;
+	float texScale = 250.0f;	// world units covered by one repeat of the texture
+
+	void initialize(glm::vec3 position, glm::vec3 scale, const char *texturePath, float texScale)
 	{
 		this->position = position;
 		this->scale = scale;
+		this->texScale = texScale;
 
 		glGenVertexArrays(1, &vertexArrayID);
 		glBindVertexArray(vertexArrayID);
@@ -609,6 +638,17 @@ struct Plane {
 		shadowMapID        = glGetUniformLocation(programID, "shadowMap");
 		lightPositionID    = glGetUniformLocation(programID, "lightPosition");
 		lightIntensityID   = glGetUniformLocation(programID, "lightIntensity");
+		textureSamplerID   = glGetUniformLocation(programID, "groundTexture");
+		texScaleID         = glGetUniformLocation(programID, "texScale");
+
+		// The texture repeats (GL_REPEAT) and uses mipmaps, see LoadTextureTileBox
+		textureID = LoadTextureTileBox(texturePath);
+
+		// Optional: sharper ground at grazing angles (GL_EXT_texture_filter_anisotropic, widely supported)
+		glBindTexture(GL_TEXTURE_2D, textureID);
+		GLfloat maxAniso = 0.0f;
+		glGetFloatv(0x84FF, &maxAniso);		// GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+		if (maxAniso > 1.0f) glTexParameterf(GL_TEXTURE_2D, 0x84FE, std::min(maxAniso, 8.0f));
 
 		glBindVertexArray(0);
 	}
@@ -616,6 +656,7 @@ struct Plane {
 	void render(glm::mat4 vp, glm::mat4 lightVP, GLuint shadowTexture, glm::vec3 lightPos)
 	{
 		glUseProgram(programID);
+		setFog(programID);
 		glBindVertexArray(vertexArrayID);
 
 		glEnableVertexAttribArray(0);
@@ -644,6 +685,13 @@ struct Plane {
 		glBindTexture(GL_TEXTURE_2D, shadowTexture);
 		glUniform1i(shadowMapID, 0);
 
+		// Ground texture on unit 1 (unit 0 holds the shadow map)
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, textureID);
+		glUniform1i(textureSamplerID, 1);
+		glUniform1f(texScaleID, texScale);
+		glActiveTexture(GL_TEXTURE0);
+
 		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, (void*)0);
 
 		glDisableVertexAttribArray(0);
@@ -654,6 +702,132 @@ struct Plane {
 	void cleanup() {
 		glDeleteBuffers(1, &vertexBufferID);
 		glDeleteBuffers(1, &colorBufferID);
+		glDeleteBuffers(1, &indexBufferID);
+		glDeleteVertexArrays(1, &vertexArrayID);
+		glDeleteTextures(1, &textureID);
+		glDeleteProgram(programID);
+	}
+};
+
+// ---------------------------------------------------------------------------
+// Ponds: flat water discs a little above the ground (the ground quad sits at y = -1).
+// One unit-disc mesh is shared; each pond is drawn with its own centre, radius and shoreline phase.
+// pond.vert wobbles the rim (a factor between about 0.8 and 1.2), so props should keep out to 1.25 * radius.
+// ---------------------------------------------------------------------------
+static const float pondY = -0.4f;		// water surface height. Above the ground, below the props' bases
+
+struct PondInstance {
+	glm::vec3 centre;		// x and z matter, y is replaced by pondY
+	float radius;			// world units, before the shoreline wobble
+	float phase;			// changes the shoreline shape
+};
+
+struct Pond {
+	static const int rimSegments = 64;
+
+	GLuint vertexArrayID;
+	GLuint vertexBufferID;
+	GLuint edgeBufferID;
+	GLuint indexBufferID;
+	int indexCount = 0;
+
+	GLuint programID;
+	GLuint vpID, centreID, radiusID, phaseID;
+	GLuint lightPositionID, lightIntensityID, timeID;
+
+	void initialize() {
+		// Triangle fan: vertex 0 is the centre, vertices 1..N are the rim
+		std::vector<GLfloat> vertices;
+		std::vector<GLfloat> edges;
+		std::vector<GLuint> indices;
+
+		vertices.insert(vertices.end(), { 0.0f, 0.0f, 0.0f });
+		edges.push_back(0.0f);
+		for (int i = 0; i < rimSegments; ++i) {
+			float a = glm::two_pi<float>() * i / rimSegments;
+			vertices.insert(vertices.end(), { cos(a), 0.0f, sin(a) });
+			edges.push_back(1.0f);
+		}
+		for (int i = 0; i < rimSegments; ++i) {
+			// Counter-clockwise seen from above (+Y)
+			indices.push_back(0);
+			indices.push_back(1 + (i + 1) % rimSegments);
+			indices.push_back(1 + i);
+		}
+		indexCount = (int)indices.size();
+
+		glGenVertexArrays(1, &vertexArrayID);
+		glBindVertexArray(vertexArrayID);
+
+		glGenBuffers(1, &vertexBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
+		glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(GLfloat), vertices.data(), GL_STATIC_DRAW);
+		glEnableVertexAttribArray(0);
+		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, 0);
+
+		glGenBuffers(1, &edgeBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, edgeBufferID);
+		glBufferData(GL_ARRAY_BUFFER, edges.size() * sizeof(GLfloat), edges.data(), GL_STATIC_DRAW);
+		glEnableVertexAttribArray(1);
+		glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 0, 0);
+
+		glGenBuffers(1, &indexBufferID);
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
+		glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(GLuint), indices.data(), GL_STATIC_DRAW);
+
+		programID = LoadShadersFromFile("../final_project/shader/pond.vert", "../final_project/shader/pond.frag");
+		if (programID == 0)
+		{
+			std::cerr << "Failed to load pond shaders." << std::endl;
+		}
+
+		vpID             = glGetUniformLocation(programID, "VP");
+		centreID         = glGetUniformLocation(programID, "centre");
+		radiusID         = glGetUniformLocation(programID, "radius");
+		phaseID          = glGetUniformLocation(programID, "phase");
+		lightPositionID  = glGetUniformLocation(programID, "lightPosition");
+		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
+		timeID           = glGetUniformLocation(programID, "time");
+
+		glBindVertexArray(0);
+	}
+
+	// Draw after the ground and before the opaque props. Ponds do not cast or receive shadows.
+	void render(const glm::mat4 &vp, const std::vector<PondInstance> &ponds, const glm::vec3 &lightPos, float time) {
+		if (ponds.empty()) return;
+
+		glUseProgram(programID);
+		setFog(programID);
+		glBindVertexArray(vertexArrayID);
+
+		glUniformMatrix4fv(vpID, 1, GL_FALSE, &vp[0][0]);
+		glUniform3fv(lightPositionID, 1, &lightPos[0]);
+		glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
+		glUniform1f(timeID, time);
+
+		// Soft, see-through shoreline: blend, and do not write depth so nothing behind the rim is hidden
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		glDepthMask(GL_FALSE);
+		glDisable(GL_CULL_FACE);
+
+		for (const PondInstance &p : ponds) {
+			glm::vec3 centre(p.centre.x, pondY, p.centre.z);
+			glUniform3fv(centreID, 1, &centre[0]);
+			glUniform1f(radiusID, p.radius);
+			glUniform1f(phaseID, p.phase);
+			glDrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_INT, (void*)0);
+		}
+
+		glEnable(GL_CULL_FACE);
+		glDepthMask(GL_TRUE);
+		glDisable(GL_BLEND);
+		glBindVertexArray(0);
+	}
+
+	void cleanup() {
+		glDeleteBuffers(1, &vertexBufferID);
+		glDeleteBuffers(1, &edgeBufferID);
 		glDeleteBuffers(1, &indexBufferID);
 		glDeleteVertexArrays(1, &vertexArrayID);
 		glDeleteProgram(programID);
@@ -762,10 +936,11 @@ static MaterialParams getPrimitiveMaterial(tinygltf::Model &model, const tinyglt
 	return m;
 }
 
+// An asset: one glTF loaded once (buffers, textures, programs). Where and how often it is drawn is
+// decided by the caller, see beginPass() / drawInstance() below and PropInstance after this struct.
 struct Model {
-	glm::vec3 position;
-	glm::vec3 scale;
-	float rotation;
+	float baseScale = 1.0f;		// brings the file's units to the size the asset should have in the world
+	bool loaded = false;
 
 	// Shader variable IDs
 	GLuint mvpMatrixID;
@@ -971,19 +1146,13 @@ void prepareNodeTransforms()
 }
 
 
-	void initialize(
-		const char* filename,
-		glm::vec3 position,
-		float rotation,
-		glm::vec3 scale)
+	void initialize(const char* filename, float baseScale = 1.0f)
 	{
 		if (!loadModel(model, filename)) {
 			return;
 		}
 
-		this->position = position;
-		this->rotation = rotation;
-		this->scale = scale;
+		this->baseScale = baseScale;
 
 		// Calculate glTF node transformations
 		prepareNodeTransforms();
@@ -1029,6 +1198,8 @@ void prepareNodeTransforms()
 		// Depth shader uniforms
 		depthMatrixID = glGetUniformLocation(depthProgramID, "MVP");
 		depthNodeMatrixID = glGetUniformLocation(depthProgramID, "nodeMatrix");
+
+		loaded = true;
 	}
 
 	void bindMesh(std::vector<PrimitiveObject> &primitiveObjects,
@@ -1264,39 +1435,27 @@ void prepareNodeTransforms()
 		}
 	}
 
-	void render(glm::mat4 vp,glm::mat4 lightVP,int pass,GLuint shadowTexture,glm::vec3 lightPosition){
-
-		glm::mat4 modelMatrix = glm::mat4(1.0f);
-		modelMatrix = glm::translate(modelMatrix, position);
-		modelMatrix = glm::rotate(modelMatrix, rotation, glm::vec3(0.0f, 1.0f, 0.0f));
-		modelMatrix = glm::scale(modelMatrix, scale);
+	// Set up the program and the per-pass state once, then call drawInstance() for every copy.
+	// pass 1 = depth from the light (shadow map), pass 2 = lit scene from the camera
+	void beginPass(int pass, GLuint shadowTexture, glm::vec3 lightPos)
+	{
+		if (!loaded) return;
 
 		if (pass == 1)
 		{
 			glUseProgram(depthProgramID);
 			mainPass = false;
 			activeNodeMatrixID = depthNodeMatrixID;
-			glm::mat4 lightMVP = lightVP * modelMatrix;
-			glUniformMatrix4fv(depthMatrixID,1,GL_FALSE,&lightMVP[0][0]);
 		}
 		else
 		{
 			glUseProgram(programID);
+			setFog(programID);
 			mainPass = true;
 			activeNodeMatrixID = nodeMatrixID;
-			glm::mat4 mvp = vp * modelMatrix;
-			glm::mat4 lightMVP = lightVP * modelMatrix;
 
-			glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(modelMatrix)));
-
-			glUniformMatrix4fv(mvpMatrixID,1,GL_FALSE,&mvp[0][0]);
-			glUniformMatrix4fv(modelMatrixID,1,GL_FALSE,&modelMatrix[0][0]);
-			glUniformMatrix3fv(normalMatrixID,1,GL_FALSE,&normalMatrix[0][0]);
-			glUniformMatrix4fv(lightSpaceMatrixID,1,GL_FALSE,&lightMVP[0][0]);
-			glUniform3fv(lightPositionID,1,&lightPosition[0]);
-
-			glUniform3fv(lightIntensityID,1,&lightIntensity[0]);
-
+			glUniform3fv(lightPositionID, 1, &lightPos[0]);
+			glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
 			glUniform3f(objectColorID, 1.0f, 1.0f, 1.0f);
 
 			// Shadow map: texture unit 0
@@ -1307,12 +1466,38 @@ void prepareNodeTransforms()
 			// Model texture: texture unit 1
 			glUniform1i(textureSamplerID, 1);
 		}
+	}
+
+	// Draw one copy of the asset. 'placement' puts it in the world (translation, yaw, scale);
+	// the asset's baseScale is applied on top. Call beginPass() first, with the same pass.
+	void drawInstance(const glm::mat4 &vp, const glm::mat4 &lightVP, const glm::mat4 &placement)
+	{
+		if (!loaded) return;
+
+		glm::mat4 modelMatrix = glm::scale(placement, glm::vec3(baseScale));
+		glm::mat4 lightMVP = lightVP * modelMatrix;
+
+		if (!mainPass)
+		{
+			glUniformMatrix4fv(depthMatrixID, 1, GL_FALSE, &lightMVP[0][0]);
+		}
+		else
+		{
+			glm::mat4 mvp = vp * modelMatrix;
+			glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(modelMatrix)));
+
+			glUniformMatrix4fv(mvpMatrixID, 1, GL_FALSE, &mvp[0][0]);
+			glUniformMatrix4fv(modelMatrixID, 1, GL_FALSE, &modelMatrix[0][0]);
+			glUniformMatrix3fv(normalMatrixID, 1, GL_FALSE, &normalMatrix[0][0]);
+			glUniformMatrix4fv(lightSpaceMatrixID, 1, GL_FALSE, &lightMVP[0][0]);
+		}
 
 		drawModel(primitiveObjects, model);
 	}
 
 	void cleanup()
 	{
+		if (!loaded) return;
 		std::set<GLuint> buffers;
 		for (const PrimitiveObject& obj : primitiveObjects)
 		{
@@ -1333,6 +1518,42 @@ void prepareNodeTransforms()
 	}
 };
 
+
+// ---------------------------------------------------------------------------
+// Props: placed copies of assets. A cell generator will produce these for the infinite scene.
+// ---------------------------------------------------------------------------
+enum AssetType { ASSET_PINE, ASSET_LANTERN, ASSET_ROCK, ASSET_CLOVER, ASSET_GRASS, ASSET_MUSHROOM, ASSET_COUNT };
+
+struct PropInstance {
+	int type;				// AssetType, index into the asset array
+	glm::vec3 position;
+	float yaw;				// rotation about the Y axis, radians
+	float scale;			// uniform multiplier on the asset's baseScale
+};
+
+static glm::mat4 placementMatrix(const PropInstance &p) {
+	glm::mat4 m = glm::translate(glm::mat4(1.0f), p.position);
+	m = glm::rotate(m, p.yaw, glm::vec3(0.0f, 1.0f, 0.0f));
+	return glm::scale(m, glm::vec3(p.scale));
+}
+
+// Draw every prop, grouped by asset so each asset's program and light state is set once per pass
+static void drawProps(Model *assets, const std::vector<PropInstance> &props,
+					  const glm::mat4 &vp, const glm::mat4 &lightVP,
+					  int pass, GLuint shadowTexture, const glm::vec3 &lightPos)
+{
+	for (int t = 0; t < ASSET_COUNT; ++t) {
+		bool begun = false;
+		for (const PropInstance &p : props) {
+			if (p.type != t) continue;
+			if (!begun) {
+				assets[t].beginPass(pass, shadowTexture, lightPos);
+				begun = true;
+			}
+			assets[t].drawInstance(vp, lightVP, placementMatrix(p));
+		}
+	}
+}
 
 struct MyBot {
 	// Shader variable IDs (main pass)
@@ -2008,6 +2229,7 @@ struct MyBot {
 			activeNodeMatrixID = depthNodeMatrixID;
 		} else {
 			glUseProgram(programID);
+			setFog(programID);
 
 			glm::mat4 mvp = vp * modelMatrix;
 			glm::mat4 lightMVP = lightVP * modelMatrix;
@@ -2116,7 +2338,7 @@ int main(void)
 	}
 
 	// Background
-	glClearColor(0.6f, 0.7f, 0.9f, 1.0f);
+	glClearColor(fogColor.r, fogColor.g, fogColor.b, 1.0f);
 
 	glEnable(GL_DEPTH_TEST);
 	glEnable(GL_CULL_FACE);
@@ -2125,25 +2347,51 @@ int main(void)
 	skybox.initialize(glm::vec3(0.0f),glm::vec3(500.0f));
 
 	Plane ground;
-	ground.initialize(glm::vec3(0.0f),glm::vec3(1000.0f,1.0f,1000.0f));
+	ground.initialize(glm::vec3(0.0f),glm::vec3(1000.0f,1.0f,1000.0f), "../final_project/ground.png", 250.0f);
+
+	// Ponds: hand placed for now. The cell generator will produce these later.
+	Pond pond;
+	pond.initialize();
+	std::vector<PondInstance> ponds = {
+		{ glm::vec3(  60.0f, pondY, 500.0f), 110.0f, 0.0f },
+		{ glm::vec3(-380.0f, pondY, 150.0f),  90.0f, 2.1f },
+	};
 
 	ShadowMap shadow;
 	shadow.initialize();
 
-	// models
-	Model pine1;
-	pine1.initialize("../final_project/model/Pine/Pine_1.gltf",
-		glm::vec3(-200.0f, 0.0f, -500.0f),
-		glm::radians(0.0f),
-		glm::vec3(50.0f)
-		);
+	// Assets: each glTF is loaded once. The second argument is the scale that brings it to its size in the world.
+	Model assets[ASSET_COUNT];
+	assets[ASSET_PINE].initialize("../final_project/model/Pine/Pine_1.gltf", 50.0f);
+	assets[ASSET_LANTERN].initialize("../final_project/model/Lantern/Lantern.gltf", 10.0f);
+	assets[ASSET_ROCK].initialize("../final_project/model/Rock/Rock_Medium_1.gltf", 20.0f);
+	assets[ASSET_MUSHROOM].initialize("../final_project/model/Foliage/Mushroom_Common.gltf", 80.0f);
+	assets[ASSET_GRASS].initialize("../final_project/model/Foliage/Grass_Wispy_Tall.gltf", 50.0f);
+	assets[ASSET_CLOVER].initialize("../final_project/model/Foliage/Clover_1.gltf",50.0f);
 
-	Model lantern;
-	lantern.initialize("../final_project/model/Lantern/Lantern.gltf",
-		glm::vec3(-50.0f,0.0f,-50.0f),
-		glm::radians(45.0f),
-		glm::vec3(10.0f));
 
+	// Instances: hand placed for now. A cell generator will fill this list for the infinite scene.
+	std::vector<PropInstance> props = {
+		{ ASSET_PINE,    glm::vec3(-200.0f, 0.0f, -500.0f), glm::radians(0.0f),   1.0f },
+		{ ASSET_PINE,    glm::vec3( 250.0f, 0.0f, -650.0f), glm::radians(70.0f),  1.2f },
+		{ ASSET_PINE,    glm::vec3(-450.0f, 0.0f, -300.0f), glm::radians(200.0f), 0.8f },
+		{ ASSET_PINE,    glm::vec3( 400.0f, 0.0f, -200.0f), glm::radians(130.0f), 1.0f },
+		{ ASSET_LANTERN, glm::vec3( -50.0f, 0.0f,  -50.0f), glm::radians(45.0f),  1.0f },
+		{ASSET_ROCK, glm::vec3(100.0f,0.0f,-300.0f),glm::radians(0.0f),   1.0f },
+		{ASSET_CLOVER, glm::vec3(350.0f, 0.0f, 350.0f), glm::radians(0.0f),   1.0f },
+		{ASSET_GRASS, glm::vec3(400.0f, 0.0f, 350.0f), glm::radians(0.0f),   1.0f },
+		{ASSET_MUSHROOM, glm::vec3(350.0f, 0.0f, -200.0f), glm::radians(0.0f),   1.0f },
+	};
+
+
+	// Rocks around the first pond's bank
+	for (int i = 0; i < 7; ++i) {
+		float a = glm::two_pi<float>() * i / 7.0f + 0.4f;
+		float r = ponds[0].radius * 1.35f;
+		props.push_back({ ASSET_ROCK,
+			glm::vec3(ponds[0].centre.x + r * cos(a), 0.0f, ponds[0].centre.z + r * sin(a)),
+			a * 3.0f, 0.7f + 0.15f * (i % 3) });
+	}
 
 	MyBot stag;
 	stag.initialize("../final_project/model/Stag/stag.gltf");
@@ -2164,7 +2412,7 @@ int main(void)
 
 	glm::mat4 viewMatrix, projectionMatrix;
 	glm::float32 FoV = 80.0f;
-	glm::float32 zNear = 0.1f;
+	glm::float32 zNear = 1.0f;		// 1 rather than 0.1: far better depth precision, so the water does not flicker against the ground
 	glm::float32 zFar = 2000.0f;
 
 	projectionMatrix = glm::perspective(
@@ -2208,8 +2456,7 @@ int main(void)
 		shadow.begin();
 		stag.render(vp, lightVP, stagMatrix, 1, shadow.depthTextureID, lightPosition);
 
-		pine1.render(vp,lightVP,1,shadow.depthTextureID, lightPosition);
-		lantern.render(vp,lightVP,1,shadow.depthTextureID, lightPosition);
+		drawProps(assets, props, vp, lightVP, 1, shadow.depthTextureID, lightPosition);
 
 		int fbWidth, fbHeight;
 		glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
@@ -2226,9 +2473,9 @@ int main(void)
 		glDepthMask(GL_TRUE);
 
 		ground.render(vp, lightVP, shadow.depthTextureID, lightPosition);
+		pond.render(vp, ponds, lightPosition, (float)glfwGetTime());
 		stag.render(vp, lightVP, stagMatrix, 2, shadow.depthTextureID, lightPosition);
-		pine1.render(vp,lightVP,2,shadow.depthTextureID, lightPosition);
-		lantern.render(vp,lightVP,2,shadow.depthTextureID, lightPosition);
+		drawProps(assets, props, vp, lightVP, 2, shadow.depthTextureID, lightPosition);
 
 
 		// FPS tracking: count frames over a couple of seconds and take the average
@@ -2257,10 +2504,12 @@ int main(void)
 	//}
 
 	stag.cleanup();
-	pine1.cleanup();
-	lantern.cleanup();
+	for (int i = 0; i < ASSET_COUNT; ++i) {
+		assets[i].cleanup();
+	}
 	shadow.cleanup();
 	ground.cleanup();
+	pond.cleanup();
 	skybox.cleanup();
 
 	// Close OpenGL window and terminate GLFW
@@ -2354,6 +2603,16 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action, int mod
 
 	if (key == GLFW_KEY_N && action == GLFW_PRESS)
 		animationIndex++;
+
+	// Fog controls: F toggles, [ and ] change how far you can see
+	if (key == GLFW_KEY_F && action == GLFW_PRESS)
+		fogEnabled = !fogEnabled;
+
+	if (key == GLFW_KEY_LEFT_BRACKET && (action == GLFW_REPEAT || action == GLFW_PRESS))
+		fogEnd = std::max(fogEnd - 50.0f, 200.0f);
+
+	if (key == GLFW_KEY_RIGHT_BRACKET && (action == GLFW_REPEAT || action == GLFW_PRESS))
+		fogEnd = std::min(fogEnd + 50.0f, 1800.0f);
 
 	if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
 		glfwSetWindowShouldClose(window, GL_TRUE);
