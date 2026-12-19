@@ -1,15 +1,15 @@
 #version 330 core
 
+in vec3 color;
 in vec3 worldPosition;
-in vec3 worldNormal;
 in vec4 lightSpacePos;
-in vec2 uv;
-
-uniform vec3 objectColor;
 
 uniform sampler2D shadowMap;
 uniform vec3 lightPosition;
 uniform vec3 lightIntensity;
+
+uniform sampler2D groundTexture;   // texture unit 1
+uniform float texScale;           // world units per texture repeat
 
 // Must match depthNear / depthFar in final_project.cpp
 const float DEPTH_NEAR = 1.0;
@@ -54,8 +54,34 @@ vec3 shade(vec3 albedo, vec3 N, vec3 worldPos, vec4 lightSpacePos) {
 	return pow(colour, vec3(1.0 / 2.2));                  // gamma
 }
 
+// ---- Fog: fade towards fogColor with distance from the camera, plus a low mist layer ----
+uniform vec3  cameraPos;
+uniform vec3  fogColor;
+uniform float fogStart;      // distance where the fade begins
+uniform float fogEnd;        // distance where it is fully opaque (keep <= (R - 1) * cellSize)
+uniform float mistAmount;    // 0 = no low mist
+uniform float mistFalloff;   // larger = thinner mist layer
+
+vec3 applyFog(vec3 colour, vec3 worldPos) {
+	float d = distance(worldPos, cameraPos);
+	float t = clamp((d - fogStart) / (fogEnd - fogStart), 0.0, 1.0);
+	float f = t * t * (3.0 - 2.0 * t);                                   // smooth S-curve gradient
+
+	// Mist hugs the ground and thins with height. The distance fog above is a floor
+	// (max), so tall objects still reach 100% fog at fogEnd and nothing pops in.
+	float mist = mistAmount * exp(-max(worldPos.y, 0.0) * mistFalloff) * clamp(d / fogEnd, 0.0, 1.0);
+
+	return mix(colour, fogColor, clamp(max(f, mist), 0.0, 1.0));
+}
+
 out vec3 finalColor;
 
 void main() {
-	finalColor = shade(objectColor, normalize(worldNormal), worldPosition, lightSpacePos);
+	// UVs come from the world position, so the texture stays fixed in the world while the quad
+	// follows the camera, and it tiles forever. The vertex colour is no longer used.
+	vec3 albedo = texture(groundTexture, worldPosition.xz / texScale).rgb;
+
+	// The ground is a flat plane facing +Y
+	finalColor = shade(albedo, vec3(0.0, 1.0, 0.0), worldPosition, lightSpacePos);
+	finalColor = applyFog(finalColor, worldPosition);
 }
