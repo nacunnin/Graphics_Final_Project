@@ -107,6 +107,21 @@ static void setLanterns(GLuint program) {
 	glUniform1f(glGetUniformLocation(program, "lanternRange"), lanternRange);
 }
 
+// Bloom settings (see struct Bloom)
+static bool bloomEnabled = true;
+static float bloomStrength = 1.0f;				// how much of the blurred glow is added to the scene
+static float exposure = 1.0f;					// brightness of the final image
+static const int blurPasses = 10;				// 5 horizontal + 5 vertical Gaussian passes
+static const int blurDownscale = 2;				// the blur runs at 1/2 the resolution: cheaper, and a wider glow
+
+// The sky texture and fogColor are display colours. The scene is rendered in HDR and tone mapped once at the
+// end (bloom_final.frag), so they are converted to the HDR value that the tone map turns back into the same
+// colour (the shaders do the same, see toHDR). Used for the clear colour.
+static glm::vec3 displayToHDR(const glm::vec3 &c) {
+	glm::vec3 l = glm::min(glm::pow(c, glm::vec3(2.2f)), glm::vec3(0.95f));
+	return l / (glm::vec3(1.0f) - l);
+}
+
 // Animation (as in lab 4)
 static bool playAnimation = true;
 static float playbackSpeed = 1.0f;
@@ -577,6 +592,177 @@ struct ShadowMap {
 	void cleanup() {
 		glDeleteFramebuffers(1, &frameBufferID);
 		glDeleteTextures(1, &depthTextureID);
+	}
+};
+
+// ---------------------------------------------------------------------------
+// Bloom (LearnOpenGL, Advanced Lighting / Bloom). The scene is drawn into a floating-point (HDR)
+// framebuffer with TWO colour outputs: the scene itself, and only the parts brighter than a threshold.
+// The bright image is blurred (Gaussian, ping-pong between two framebuffers) and added back onto the scene
+// when it is tone mapped and drawn to the window.
+// ---------------------------------------------------------------------------
+struct Bloom {
+	GLuint hdrFBO = 0;					// the scene is drawn into this
+	GLuint sceneTex[2] = { 0, 0 };		// colour attachment 0 = scene, 1 = bright parts only
+	GLuint depthRBO = 0;				// depth buffer (a renderbuffer, nothing needs to read it)
+	GLuint pingFBO[2] = { 0, 0 };		// two framebuffers for the blur: read one, write the other
+	GLuint pingTex[2] = { 0, 0 };
+	GLuint blurProgram = 0, finalProgram = 0;
+	GLuint quadVAO = 0, quadVBO = 0;
+	int width = 0, height = 0;			// size of the HDR buffers (the window)
+	int blurWidth = 0, blurHeight = 0;	// size of the blur buffers
+
+	// A floating-point colour texture. 16 bits per channel so values above 1.0 survive.
+	static GLuint makeTexture(int w, int h) {
+		GLuint tex;
+		glGenTextures(1, &tex);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);	// so the blur does not wrap round the screen
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		return tex;
+	}
+
+	void initialize() {
+		blurProgram = LoadShadersFromFile("../final_project/shader/bloom_quad.vert", "../final_project/shader/blur.frag");
+		finalProgram = LoadShadersFromFile("../final_project/shader/bloom_quad.vert", "../final_project/shader/bloom_final.frag");
+
+		// A quad that covers the whole screen (two triangles): position (x, y, z) and uv
+		float quad[] = {
+			-1.0f,  1.0f, 0.0f,  0.0f, 1.0f,
+			-1.0f, -1.0f, 0.0f,  0.0f, 0.0f,
+			 1.0f,  1.0f, 0.0f,  1.0f, 1.0f,
+			 1.0f, -1.0f, 0.0f,  1.0f, 0.0f,
+		};
+		glGenVertexArrays(1, &quadVAO);
+		glGenBuffers(1, &quadVBO);
+		glBindVertexArray(quadVAO);
+		glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+		glEnableVertexAttribArray(0);
+		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
+		glEnableVertexAttribArray(1);
+		glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
+		glBindVertexArray(0);
+	}
+
+	void destroyBuffers() {
+		if (hdrFBO) glDeleteFramebuffers(1, &hdrFBO);
+		if (depthRBO) glDeleteRenderbuffers(1, &depthRBO);
+		glDeleteTextures(2, sceneTex);
+		glDeleteFramebuffers(2, pingFBO);
+		glDeleteTextures(2, pingTex);
+		hdrFBO = depthRBO = 0;
+		sceneTex[0] = sceneTex[1] = pingFBO[0] = pingFBO[1] = pingTex[0] = pingTex[1] = 0;
+	}
+
+	// (Re)create the framebuffers for a window of w x h
+	void resize(int w, int h) {
+		destroyBuffers();
+		width = w;
+		height = h;
+		blurWidth = std::max(w / blurDownscale, 1);
+		blurHeight = std::max(h / blurDownscale, 1);
+
+		// HDR framebuffer: two colour attachments (multiple render targets) + depth
+		glGenFramebuffers(1, &hdrFBO);
+		glBindFramebuffer(GL_FRAMEBUFFER, hdrFBO);
+		for (int i = 0; i < 2; ++i) {
+			sceneTex[i] = makeTexture(w, h);
+			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, sceneTex[i], 0);
+		}
+		glGenRenderbuffers(1, &depthRBO);
+		glBindRenderbuffer(GL_RENDERBUFFER, depthRBO);
+		glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+		glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthRBO);
+		// Tell OpenGL that the fragment shaders write to both attachments (location 0 and location 1)
+		GLenum attachments[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+		glDrawBuffers(2, attachments);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+			std::cerr << "HDR framebuffer is incomplete." << std::endl;
+
+		// Ping-pong framebuffers for the blur
+		glGenFramebuffers(2, pingFBO);
+		for (int i = 0; i < 2; ++i) {
+			glBindFramebuffer(GL_FRAMEBUFFER, pingFBO[i]);
+			pingTex[i] = makeTexture(blurWidth, blurHeight);
+			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pingTex[i], 0);
+			if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+				std::cerr << "Blur framebuffer is incomplete." << std::endl;
+		}
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	}
+
+	// Start drawing the scene: bind the HDR framebuffer and clear it. fogHDR is the sky's colour at the horizon.
+	void begin(int w, int h, const glm::vec3 &fogHDR) {
+		if (w != width || h != height) resize(w, h);
+		glBindFramebuffer(GL_FRAMEBUFFER, hdrFBO);
+		glViewport(0, 0, w, h);
+		// Not glClear: the two attachments need different clear colours. The scene starts as fog, the bright image as black.
+		float scene[4] = { fogHDR.r, fogHDR.g, fogHDR.b, 1.0f };
+		float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+		glClearBufferfv(GL_COLOR, 0, scene);
+		glClearBufferfv(GL_COLOR, 1, black);
+		glClear(GL_DEPTH_BUFFER_BIT);
+	}
+
+	void drawQuad() {
+		glBindVertexArray(quadVAO);
+		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		glBindVertexArray(0);
+	}
+
+	// Blur the bright image, then draw scene + glow to the window
+	void end() {
+		glDisable(GL_DEPTH_TEST);
+		glDisable(GL_CULL_FACE);
+		glDisable(GL_BLEND);
+
+		bool horizontal = true;
+		if (bloomEnabled) {
+			glViewport(0, 0, blurWidth, blurHeight);
+			glUseProgram(blurProgram);
+			glUniform1i(glGetUniformLocation(blurProgram, "image"), 0);
+			glUniform2f(glGetUniformLocation(blurProgram, "texelSize"), 1.0f / blurWidth, 1.0f / blurHeight);
+			GLint horizontalID = glGetUniformLocation(blurProgram, "horizontal");
+			glActiveTexture(GL_TEXTURE0);
+			for (int i = 0; i < blurPasses; ++i) {
+				glBindFramebuffer(GL_FRAMEBUFFER, pingFBO[horizontal]);
+				glUniform1i(horizontalID, horizontal);
+				// The first pass reads the bright image; every other pass reads what the previous pass wrote
+				glBindTexture(GL_TEXTURE_2D, i == 0 ? sceneTex[1] : pingTex[!horizontal]);
+				drawQuad();
+				horizontal = !horizontal;
+			}
+		}
+
+		// Final: scene + blurred bright parts, tone mapped, to the window. The last pass wrote to pingTex[!horizontal].
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		glViewport(0, 0, width, height);
+		glUseProgram(finalProgram);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, sceneTex[0]);
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, bloomEnabled ? pingTex[!horizontal] : sceneTex[1]);
+		glUniform1i(glGetUniformLocation(finalProgram, "scene"), 0);
+		glUniform1i(glGetUniformLocation(finalProgram, "bloomBlur"), 1);
+		glUniform1f(glGetUniformLocation(finalProgram, "exposure"), exposure);
+		glUniform1f(glGetUniformLocation(finalProgram, "bloomStrength"), bloomEnabled ? bloomStrength : 0.0f);
+		drawQuad();
+
+		glActiveTexture(GL_TEXTURE0);
+		glEnable(GL_DEPTH_TEST);
+		glEnable(GL_CULL_FACE);
+	}
+
+	void cleanup() {
+		destroyBuffers();
+		glDeleteProgram(blurProgram);
+		glDeleteProgram(finalProgram);
+		glDeleteVertexArrays(1, &quadVAO);
+		glDeleteBuffers(1, &quadVBO);
 	}
 };
 
@@ -2738,6 +2924,9 @@ int main(void)
 	ShadowMap shadow;
 	shadow.initialize();
 
+	Bloom bloom;
+	bloom.initialize();
+
 	// Assets: each glTF is loaded once. The second argument is the scale that brings it to its size in the world.
 	Model assets[ASSET_COUNT];
 	assets[ASSET_PINE].initialize("../final_project/model/Pine/Pine_1.gltf", 50.0f);
@@ -2859,7 +3048,8 @@ int main(void)
 		glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
 		shadow.end(fbWidth, fbHeight);
 
-		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		// Pass 2: render the scene from the camera, into the HDR framebuffer (cleared to the fog colour)
+		bloom.begin(fbWidth, fbHeight, displayToHDR(fogColor));
 
 		skybox.position = eye_center;
 		ground.position = glm::vec3(floor(eye_center.x), 0.0f, floor(eye_center.z));
@@ -2873,6 +3063,9 @@ int main(void)
 		stag.render(vp, lightVP, stagMatrix, 2, shadow.depthTextureID, moonDirection);
 		drawProps(assets, visibleProps, vp, lightVP, 2, shadow.depthTextureID, moonDirection);
 
+		// Pass 3: blur the bright parts and draw scene + glow to the window
+		bloom.end();
+
 		// FPS tracking: count frames over a couple of seconds and take the average
 		frames++;
 		fTime += deltaTime;
@@ -2882,7 +3075,8 @@ int main(void)
 			fTime = 0;
 
 			std::stringstream stream;
-			stream << std::fixed << std::setprecision(2) << "Final Project | Frames per second (FPS): " << fps;
+			stream << std::fixed << std::setprecision(2) << "Final Project | Frames per second (FPS): " << fps
+				   << " | Bloom: " << (bloomEnabled ? "on" : "off");
 			glfwSetWindowTitle(window, stream.str().c_str());
 		}
 
@@ -2903,6 +3097,7 @@ int main(void)
 		assets[i].cleanup();
 	}
 	shadow.cleanup();
+	bloom.cleanup();
 	ground.cleanup();
 	pond.cleanup();
 	skybox.cleanup();
@@ -3002,6 +3197,22 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action, int mod
 
 	if (key == GLFW_KEY_RIGHT_BRACKET && (action == GLFW_REPEAT || action == GLFW_PRESS))
 		fogEnd = std::min(fogEnd + 50.0f, 1800.0f);
+
+	// Bloom controls: B toggles (compare the frame rate), , and . change the glow, - and = change the exposure
+	if (key == GLFW_KEY_B && action == GLFW_PRESS)
+		bloomEnabled = !bloomEnabled;
+
+	if (key == GLFW_KEY_COMMA && (action == GLFW_REPEAT || action == GLFW_PRESS))
+		bloomStrength = std::max(bloomStrength - 0.05f, 0.0f);
+
+	if (key == GLFW_KEY_PERIOD && (action == GLFW_REPEAT || action == GLFW_PRESS))
+		bloomStrength = std::min(bloomStrength + 0.05f, 3.0f);
+
+	if (key == GLFW_KEY_MINUS && (action == GLFW_REPEAT || action == GLFW_PRESS))
+		exposure = std::max(exposure * 0.97f, 0.1f);
+
+	if (key == GLFW_KEY_EQUAL && (action == GLFW_REPEAT || action == GLFW_PRESS))
+		exposure = std::min(exposure * 1.03f, 5.0f);
 
 	if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
 		glfwSetWindowShouldClose(window, GL_TRUE);
