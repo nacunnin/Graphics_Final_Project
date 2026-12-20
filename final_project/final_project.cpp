@@ -1146,6 +1146,40 @@ void prepareNodeTransforms()
 }
 
 
+	// Size of the model: the glTF POSITION bounds of every mesh, with the node transforms applied
+	glm::vec3 boundsMin = glm::vec3(0.0f);
+	glm::vec3 boundsMax = glm::vec3(0.0f);
+
+	void computeBounds()
+	{
+		glm::vec3 lo(1e30f), hi(-1e30f);
+		for (size_t n = 0; n < model.nodes.size(); ++n) {
+			const tinygltf::Node &node = model.nodes[n];
+			if (node.mesh < 0) continue;
+			for (const tinygltf::Primitive &prim : model.meshes[node.mesh].primitives) {
+				auto it = prim.attributes.find("POSITION");
+				if (it == prim.attributes.end()) continue;
+				const tinygltf::Accessor &a = model.accessors[it->second];
+				if (a.minValues.size() < 3 || a.maxValues.size() < 3) continue;
+				for (int c = 0; c < 8; ++c) {		// the 8 corners of the box
+					glm::vec3 corner((c & 1) ? a.maxValues[0] : a.minValues[0],
+									 (c & 2) ? a.maxValues[1] : a.minValues[1],
+									 (c & 4) ? a.maxValues[2] : a.minValues[2]);
+					glm::vec3 w = glm::vec3(nodeGlobalTransforms[n] * glm::vec4(corner, 1.0f));
+					lo = glm::min(lo, w);
+					hi = glm::max(hi, w);
+				}
+			}
+		}
+		if (lo.x <= hi.x) {
+			boundsMin = lo;
+			boundsMax = hi;
+		}
+	}
+
+	// Width, height and depth in world units (baseScale applied, instance scale not)
+	glm::vec3 worldSize() const { return (boundsMax - boundsMin) * baseScale; }
+
 	void initialize(const char* filename, float baseScale = 1.0f)
 	{
 		if (!loadModel(model, filename)) {
@@ -1156,6 +1190,7 @@ void prepareNodeTransforms()
 
 		// Calculate glTF node transformations
 		prepareNodeTransforms();
+		computeBounds();
 
 		// Fallback texture for primitives that have none
 		whiteTexture = createWhiteTexture();
@@ -1565,11 +1600,28 @@ static const int cellRadius = 4;				// R: cells loaded around the camera in each
 												// fogEnd must stay <= (cellRadius - 1) * cellSize, so nothing pops in
 static const uint32_t worldSeed = 1337u;		// change it for a different world
 
-// Density tuning
-static const int   treeGrid = 2;				// candidate tree spots per cell side (3 -> up to 9 trees per cell)
-static const float treeChance = 0.35f;			// chance that a spot gets a tree
+// Density and spacing tuning. Spacing comes from the real size of each asset (measured from its glTF when
+// it loads, see assetSize), so these numbers do not depend on the units of the model files.
+static const float treeSpacing = 1.3f;			// distance between tree centres in units of "both crown radii": 1 = crowns just touch
+static const float propSpacing = 1.2f;			// the same for everything else (rocks, plants, lanterns)
+static const int treeAttempts = 5;				// placement attempts per cell. The spacing rule rejects some of them,
+static const int rockAttempts = 2;				// so these are upper limits and the real counts are lower.
+static const int grassAttempts = 4;
+static const int cloverAttempts = 3;
+static const int mushroomAttempts = 2;
 static const float pondChance = 0.12f;			// chance that a cell has a pond
 static const float lanternChance = 0.12f;
+
+// Size of each asset in world units (width, height, depth), measured in main() once the assets are loaded.
+// These defaults are only used until then.
+static glm::vec3 assetSize[ASSET_COUNT] = {
+	glm::vec3(120.0f, 450.0f, 120.0f),	// pine
+	glm::vec3(30.0f, 60.0f, 30.0f),		// lantern
+	glm::vec3(50.0f, 35.0f, 50.0f),		// rock
+	glm::vec3(30.0f, 10.0f, 30.0f),		// clover
+	glm::vec3(40.0f, 30.0f, 40.0f),		// grass
+	glm::vec3(25.0f, 25.0f, 25.0f),		// mushroom
+};
 
 // The stag stands in a clearing, so nothing is generated on top of it
 static const glm::vec2 kStagClearingCentre(-150.0f, -250.0f);
@@ -1604,7 +1656,8 @@ static glm::vec2 randPointInCell(std::mt19937 &rng, const glm::vec2 &cellMin, fl
 	return cellMin + glm::vec2(x, z);
 }
 
-// Generate one cell. Everything stays inside the cell (with a margin), so cells do not depend on each other.
+// Generate one cell. Everything stays inside the cell, so cells do not depend on each other.
+// Placement is "dart throwing": pick a random spot and keep it only if it has enough room.
 static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::vector<PondInstance> &ponds)
 {
 	std::seed_seq seed{ (uint32_t)cx, (uint32_t)cz, worldSeed };
@@ -1642,95 +1695,87 @@ static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::
 		}
 	}
 
-	// Positions that are off limits: water, and the stag's clearing
-	auto blocked = [&](const glm::vec2 &p, float pad) {
-		if (hasPond && glm::distance(p, pondCentre) < pondRadius * 1.25f + pad) return true;
-		return inClearing(p, pad);
+	// What has been placed in this cell so far, for the spacing rule
+	struct Placed { glm::vec2 p; int type; float crown; float block; };
+	std::vector<Placed> placed;
+
+	// crown = how far an instance spreads, block = how much ground it keeps free around its centre.
+	// Plants may grow under a tree's crown, so for a tree only the trunk (30% of the crown) blocks them.
+	auto crownRadius = [&](int type, float scale) {
+		return 0.5f * std::max(assetSize[type].x, assetSize[type].z) * scale;
+	};
+	auto blockRadius = [&](int type, float scale) {
+		float r = crownRadius(type, scale);
+		return type == ASSET_PINE ? 0.3f * r : r;
 	};
 
-	std::vector<glm::vec2> trees;
-	auto nearTree = [&](const glm::vec2 &p, float dist) {
-		for (const glm::vec2 &t : trees) {
-			if (glm::distance(p, t) < dist) return true;
+	// Add an instance if it has room: inside the cell (the whole crown, so cells never overlap each other),
+	// outside the clearing and the water, and far enough from everything already placed.
+	auto tryPlace = [&](int type, const glm::vec2 &p, float scale, bool avoidPond) {
+		float crown = crownRadius(type, scale);
+		float block = blockRadius(type, scale);
+		if (!insideCell(p, std::min(crown, 0.35f * cellSize))) return false;
+		if (inClearing(p, block)) return false;
+		if (avoidPond && hasPond && glm::distance(p, pondCentre) < pondRadius * 1.25f + block) return false;
+		for (const Placed &o : placed) {
+			float need = (type == ASSET_PINE && o.type == ASSET_PINE)
+				? (crown + o.crown) * treeSpacing
+				: (block + o.block) * propSpacing;
+			if (glm::distance(p, o.p) < need) return false;
 		}
-		return false;
-	};
-	auto addProp = [&](int type, const glm::vec2 &p, float scaleLo, float scaleHi) {
+		placed.push_back({ p, type, crown, block });
 		float yaw = randRange(rng, 0.0f, twoPi);
-		float scale = randRange(rng, scaleLo, scaleHi);
 		props.push_back({ type, glm::vec3(p.x, 0.0f, p.y), yaw, scale });
+		return true;
 	};
 
-	// --- Trees: a jittered grid, so they are spread out instead of clumping ---
-	const float spot = cellSize / treeGrid;
-	for (int gz = 0; gz < treeGrid; ++gz) {
-		for (int gx = 0; gx < treeGrid; ++gx) {
-			float roll = rand01(rng);
-			float ox = randRange(rng, 0.3f * spot, 0.7f * spot);
-			float oz = randRange(rng, 0.3f * spot, 0.7f * spot);
-			glm::vec2 p = cellMin + glm::vec2(gx * spot + ox, gz * spot + oz);
-			if (roll > treeChance || blocked(p, 40.0f)) continue;
-			trees.push_back(p);
-			addProp(ASSET_PINE, p, 0.8f, 1.3f);
-		}
-	}
+	// One placement attempt at a random spot in the cell
+	auto attempt = [&](int type, float scaleLo, float scaleHi) {
+		float scale = randRange(rng, scaleLo, scaleHi);
+		float margin = std::min(crownRadius(type, scale), 0.35f * cellSize);
+		glm::vec2 p = randPointInCell(rng, cellMin, margin);
+		tryPlace(type, p, scale, true);
+	};
 
-	// --- Rocks, 0 to 3 ---
-	int rockCount = (int)randRange(rng, 0.0f, 3.99f);
-	for (int i = 0; i < rockCount; ++i) {
-		glm::vec2 p = randPointInCell(rng, cellMin, 25.0f);
-		if (blocked(p, 25.0f) || nearTree(p, 80.0f)) continue;
-		addProp(ASSET_ROCK, p, 0.6f, 1.4f);
-	}
+	// Trees first, so everything else is placed around them
+	for (int i = 0; i < treeAttempts; ++i)  attempt(ASSET_PINE, 0.8f, 1.3f);
+	for (int i = 0; i < rockAttempts; ++i)  attempt(ASSET_ROCK, 0.6f, 1.4f);
 
-	// --- Rocks on the bank of the pond (outside the shoreline wobble) ---
+	// Rocks on the bank of the pond, just outside the shoreline wobble
 	if (hasPond) {
-		int bankRocks = 4 + (int)randRange(rng, 0.0f, 3.99f);
+		int bankRocks = 3 + (int)randRange(rng, 0.0f, 2.99f);		// 3 to 5
 		for (int i = 0; i < bankRocks; ++i) {
 			float a = randRange(rng, 0.0f, twoPi);
 			float r = pondRadius * randRange(rng, 1.3f, 1.4f);
-			glm::vec2 p = pondCentre + r * glm::vec2(cos(a), sin(a));
-			if (!insideCell(p, 10.0f) || inClearing(p, 20.0f) || nearTree(p, 80.0f)) continue;
-			addProp(ASSET_ROCK, p, 0.5f, 1.1f);
+			float scale = randRange(rng, 0.5f, 1.1f);
+			tryPlace(ASSET_ROCK, pondCentre + r * glm::vec2(cos(a), sin(a)), scale, false);
 		}
 	}
 
-	// --- Ground cover ---
-	int grassCount = 6 + (int)randRange(rng, 0.0f, 8.99f);		// 6 to 14
-	for (int i = 0; i < grassCount; ++i) {
-		glm::vec2 p = randPointInCell(rng, cellMin, 15.0f);
-		if (blocked(p, 15.0f) || nearTree(p, 30.0f)) continue;
-		addProp(ASSET_GRASS, p, 0.8f, 1.3f);
-	}
+	// Ground cover
+	for (int i = 0; i < grassAttempts; ++i)  attempt(ASSET_GRASS, 0.8f, 1.3f);
+	for (int i = 0; i < cloverAttempts; ++i) attempt(ASSET_CLOVER, 0.8f, 1.3f);
 
-	int cloverCount = 4 + (int)randRange(rng, 0.0f, 6.99f);		// 4 to 10
-	for (int i = 0; i < cloverCount; ++i) {
-		glm::vec2 p = randPointInCell(rng, cellMin, 15.0f);
-		if (blocked(p, 15.0f) || nearTree(p, 30.0f)) continue;
-		addProp(ASSET_CLOVER, p, 0.8f, 1.3f);
-	}
-
-	// --- Mushrooms, 0 to 2, usually at the foot of a tree ---
-	int mushroomCount = (int)randRange(rng, 0.0f, 2.99f);
-	for (int i = 0; i < mushroomCount; ++i) {
-		glm::vec2 p;
-		if (!trees.empty()) {
-			int t = std::min((int)(rand01(rng) * trees.size()), (int)trees.size() - 1);
-			float a = randRange(rng, 0.0f, twoPi);
-			float r = randRange(rng, 35.0f, 70.0f);
-			p = trees[t] + r * glm::vec2(cos(a), sin(a));
-		} else {
-			p = randPointInCell(rng, cellMin, 15.0f);
+	// Mushrooms, usually at the foot of a tree
+	std::vector<Placed> trees;
+	for (const Placed &o : placed) if (o.type == ASSET_PINE) trees.push_back(o);
+	for (int i = 0; i < mushroomAttempts; ++i) {
+		if (trees.empty()) {
+			attempt(ASSET_MUSHROOM, 0.8f, 1.3f);
+			continue;
 		}
-		if (!insideCell(p, 10.0f) || blocked(p, 10.0f)) continue;
-		addProp(ASSET_MUSHROOM, p, 0.8f, 1.3f);
+		int t = std::min((int)(rand01(rng) * trees.size()), (int)trees.size() - 1);
+		float a = randRange(rng, 0.0f, twoPi);
+		float r = trees[t].crown * randRange(rng, 0.35f, 0.8f);
+		float scale = randRange(rng, 0.8f, 1.3f);
+		tryPlace(ASSET_MUSHROOM, trees[t].p + r * glm::vec2(cos(a), sin(a)), scale, true);
 	}
 
-	// --- A lantern now and then ---
+	// A lantern now and then
 	float lanternRoll = rand01(rng);
 	glm::vec2 lanternPos = randPointInCell(rng, cellMin, 30.0f);
-	if (lanternRoll < lanternChance && !blocked(lanternPos, 30.0f) && !nearTree(lanternPos, 100.0f)) {
-		addProp(ASSET_LANTERN, lanternPos, 1.0f, 1.0f);
+	if (lanternRoll < lanternChance) {
+		tryPlace(ASSET_LANTERN, lanternPos, 1.0f, true);
 	}
 }
 
@@ -2589,6 +2634,15 @@ int main(void)
 	assets[ASSET_MUSHROOM].initialize("../final_project/model/Foliage/Mushroom_Common.gltf", 80.0f);
 	assets[ASSET_GRASS].initialize("../final_project/model/Foliage/Grass_Wispy_Tall.gltf", 50.0f);
 	assets[ASSET_CLOVER].initialize("../final_project/model/Foliage/Clover_1.gltf",50.0f);
+
+	// Measure the assets, so the generator can space them by their real size
+	const char *assetNames[ASSET_COUNT] = { "pine", "lantern", "rock", "clover", "grass", "mushroom" };
+	for (int t = 0; t < ASSET_COUNT; ++t) {
+		glm::vec3 size = assets[t].worldSize();
+		if (size.x > 0.0f && size.z > 0.0f) assetSize[t] = size;
+		std::cout << "Asset size (world units) " << assetNames[t] << ": "
+				  << assetSize[t].x << " x " << assetSize[t].y << " x " << assetSize[t].z << std::endl;
+	}
 
 
 	// The world: generated cell by cell around the camera (see generateCell). The lists are rebuilt when the
