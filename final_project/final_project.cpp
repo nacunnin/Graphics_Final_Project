@@ -86,6 +86,42 @@ static void setFog(GLuint program) {
 	glUniform1f(glGetUniformLocation(program, "mistFalloff"), mistFalloff);
 }
 
+// Lantern lights. Every lantern is a warm point light, but the shaders only light with the nearest few
+// (maxLanternLights), which is more than ever stand close together. They are updated every frame
+// (gatherLanternLights) and sent to the lit programs next to the fog (setLanterns). No shadows from them.
+static const int maxLanternLights = 8;			// MAX_LANTERNS in the shaders must match this
+static const glm::vec3 lanternColour(1.0f, 0.55f, 0.25f);		// warm candle colour
+static float lanternIntensity = 6.0f;			// HDR brightness of the light
+static const float lanternSoftness = 120.0f;	// distance where the light has fallen to half (about the size of a lantern)
+static const float lanternRange = 700.0f;		// the light is zero beyond this distance
+static const float lanternGlow = 6.0f;			// brightness of the lantern's own emissive texture
+static std::vector<glm::vec3> lanternLights;	// world positions of the lights
+
+static void setLanterns(GLuint program) {
+	glUniform1i(glGetUniformLocation(program, "lanternCount"), (int)lanternLights.size());
+	if (!lanternLights.empty())
+		glUniform3fv(glGetUniformLocation(program, "lanternPos"), (GLsizei)lanternLights.size(), &lanternLights[0][0]);
+	glm::vec3 colour = lanternColour * lanternIntensity;
+	glUniform3fv(glGetUniformLocation(program, "lanternColour"), 1, &colour[0]);
+	glUniform1f(glGetUniformLocation(program, "lanternSoftness"), lanternSoftness);
+	glUniform1f(glGetUniformLocation(program, "lanternRange"), lanternRange);
+}
+
+// Bloom settings (see struct Bloom)
+static bool bloomEnabled = true;
+static float bloomStrength = 1.0f;				// how much of the blurred glow is added to the scene
+static float exposure = 1.0f;					// brightness of the final image
+static const int blurPasses = 10;				// 5 horizontal + 5 vertical Gaussian passes
+static const int blurDownscale = 2;				// the blur runs at 1/2 the resolution: cheaper, and a wider glow
+
+// The sky texture and fogColor are display colours. The scene is rendered in HDR and tone mapped once at the
+// end (bloom_final.frag), so they are converted to the HDR value that the tone map turns back into the same
+// colour (the shaders do the same, see toHDR). Used for the clear colour.
+static glm::vec3 displayToHDR(const glm::vec3 &c) {
+	glm::vec3 l = glm::min(glm::pow(c, glm::vec3(2.2f)), glm::vec3(0.95f));
+	return l / (glm::vec3(1.0f) - l);
+}
+
 // Animation (as in lab 4)
 static bool playAnimation = true;
 static float playbackSpeed = 1.0f;
@@ -559,6 +595,177 @@ struct ShadowMap {
 	}
 };
 
+// ---------------------------------------------------------------------------
+// Bloom (LearnOpenGL, Advanced Lighting / Bloom). The scene is drawn into a floating-point (HDR)
+// framebuffer with TWO colour outputs: the scene itself, and only the parts brighter than a threshold.
+// The bright image is blurred (Gaussian, ping-pong between two framebuffers) and added back onto the scene
+// when it is tone mapped and drawn to the window.
+// ---------------------------------------------------------------------------
+struct Bloom {
+	GLuint hdrFBO = 0;					// the scene is drawn into this
+	GLuint sceneTex[2] = { 0, 0 };		// colour attachment 0 = scene, 1 = bright parts only
+	GLuint depthRBO = 0;				// depth buffer (a renderbuffer, nothing needs to read it)
+	GLuint pingFBO[2] = { 0, 0 };		// two framebuffers for the blur: read one, write the other
+	GLuint pingTex[2] = { 0, 0 };
+	GLuint blurProgram = 0, finalProgram = 0;
+	GLuint quadVAO = 0, quadVBO = 0;
+	int width = 0, height = 0;			// size of the HDR buffers (the window)
+	int blurWidth = 0, blurHeight = 0;	// size of the blur buffers
+
+	// A floating-point colour texture. 16 bits per channel so values above 1.0 survive.
+	static GLuint makeTexture(int w, int h) {
+		GLuint tex;
+		glGenTextures(1, &tex);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);	// so the blur does not wrap round the screen
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		return tex;
+	}
+
+	void initialize() {
+		blurProgram = LoadShadersFromFile("../final_project/shader/bloom_quad.vert", "../final_project/shader/blur.frag");
+		finalProgram = LoadShadersFromFile("../final_project/shader/bloom_quad.vert", "../final_project/shader/bloom_final.frag");
+
+		// A quad that covers the whole screen (two triangles): position (x, y, z) and uv
+		float quad[] = {
+			-1.0f,  1.0f, 0.0f,  0.0f, 1.0f,
+			-1.0f, -1.0f, 0.0f,  0.0f, 0.0f,
+			 1.0f,  1.0f, 0.0f,  1.0f, 1.0f,
+			 1.0f, -1.0f, 0.0f,  1.0f, 0.0f,
+		};
+		glGenVertexArrays(1, &quadVAO);
+		glGenBuffers(1, &quadVBO);
+		glBindVertexArray(quadVAO);
+		glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+		glEnableVertexAttribArray(0);
+		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
+		glEnableVertexAttribArray(1);
+		glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
+		glBindVertexArray(0);
+	}
+
+	void destroyBuffers() {
+		if (hdrFBO) glDeleteFramebuffers(1, &hdrFBO);
+		if (depthRBO) glDeleteRenderbuffers(1, &depthRBO);
+		glDeleteTextures(2, sceneTex);
+		glDeleteFramebuffers(2, pingFBO);
+		glDeleteTextures(2, pingTex);
+		hdrFBO = depthRBO = 0;
+		sceneTex[0] = sceneTex[1] = pingFBO[0] = pingFBO[1] = pingTex[0] = pingTex[1] = 0;
+	}
+
+	// (Re)create the framebuffers for a window of w x h
+	void resize(int w, int h) {
+		destroyBuffers();
+		width = w;
+		height = h;
+		blurWidth = std::max(w / blurDownscale, 1);
+		blurHeight = std::max(h / blurDownscale, 1);
+
+		// HDR framebuffer: two colour attachments (multiple render targets) + depth
+		glGenFramebuffers(1, &hdrFBO);
+		glBindFramebuffer(GL_FRAMEBUFFER, hdrFBO);
+		for (int i = 0; i < 2; ++i) {
+			sceneTex[i] = makeTexture(w, h);
+			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, sceneTex[i], 0);
+		}
+		glGenRenderbuffers(1, &depthRBO);
+		glBindRenderbuffer(GL_RENDERBUFFER, depthRBO);
+		glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+		glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthRBO);
+		// Tell OpenGL that the fragment shaders write to both attachments (location 0 and location 1)
+		GLenum attachments[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+		glDrawBuffers(2, attachments);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+			std::cerr << "HDR framebuffer is incomplete." << std::endl;
+
+		// Ping-pong framebuffers for the blur
+		glGenFramebuffers(2, pingFBO);
+		for (int i = 0; i < 2; ++i) {
+			glBindFramebuffer(GL_FRAMEBUFFER, pingFBO[i]);
+			pingTex[i] = makeTexture(blurWidth, blurHeight);
+			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pingTex[i], 0);
+			if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+				std::cerr << "Blur framebuffer is incomplete." << std::endl;
+		}
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	}
+
+	// Start drawing the scene: bind the HDR framebuffer and clear it. fogHDR is the sky's colour at the horizon.
+	void begin(int w, int h, const glm::vec3 &fogHDR) {
+		if (w != width || h != height) resize(w, h);
+		glBindFramebuffer(GL_FRAMEBUFFER, hdrFBO);
+		glViewport(0, 0, w, h);
+		// Not glClear: the two attachments need different clear colours. The scene starts as fog, the bright image as black.
+		float scene[4] = { fogHDR.r, fogHDR.g, fogHDR.b, 1.0f };
+		float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+		glClearBufferfv(GL_COLOR, 0, scene);
+		glClearBufferfv(GL_COLOR, 1, black);
+		glClear(GL_DEPTH_BUFFER_BIT);
+	}
+
+	void drawQuad() {
+		glBindVertexArray(quadVAO);
+		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		glBindVertexArray(0);
+	}
+
+	// Blur the bright image, then draw scene + glow to the window
+	void end() {
+		glDisable(GL_DEPTH_TEST);
+		glDisable(GL_CULL_FACE);
+		glDisable(GL_BLEND);
+
+		bool horizontal = true;
+		if (bloomEnabled) {
+			glViewport(0, 0, blurWidth, blurHeight);
+			glUseProgram(blurProgram);
+			glUniform1i(glGetUniformLocation(blurProgram, "image"), 0);
+			glUniform2f(glGetUniformLocation(blurProgram, "texelSize"), 1.0f / blurWidth, 1.0f / blurHeight);
+			GLint horizontalID = glGetUniformLocation(blurProgram, "horizontal");
+			glActiveTexture(GL_TEXTURE0);
+			for (int i = 0; i < blurPasses; ++i) {
+				glBindFramebuffer(GL_FRAMEBUFFER, pingFBO[horizontal]);
+				glUniform1i(horizontalID, horizontal);
+				// The first pass reads the bright image; every other pass reads what the previous pass wrote
+				glBindTexture(GL_TEXTURE_2D, i == 0 ? sceneTex[1] : pingTex[!horizontal]);
+				drawQuad();
+				horizontal = !horizontal;
+			}
+		}
+
+		// Final: scene + blurred bright parts, tone mapped, to the window. The last pass wrote to pingTex[!horizontal].
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		glViewport(0, 0, width, height);
+		glUseProgram(finalProgram);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, sceneTex[0]);
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, bloomEnabled ? pingTex[!horizontal] : sceneTex[1]);
+		glUniform1i(glGetUniformLocation(finalProgram, "scene"), 0);
+		glUniform1i(glGetUniformLocation(finalProgram, "bloomBlur"), 1);
+		glUniform1f(glGetUniformLocation(finalProgram, "exposure"), exposure);
+		glUniform1f(glGetUniformLocation(finalProgram, "bloomStrength"), bloomEnabled ? bloomStrength : 0.0f);
+		drawQuad();
+
+		glActiveTexture(GL_TEXTURE0);
+		glEnable(GL_DEPTH_TEST);
+		glEnable(GL_CULL_FACE);
+	}
+
+	void cleanup() {
+		destroyBuffers();
+		glDeleteProgram(blurProgram);
+		glDeleteProgram(finalProgram);
+		glDeleteVertexArrays(1, &quadVAO);
+		glDeleteBuffers(1, &quadVBO);
+	}
+};
+
 // Ground: a flat quad that is lit by the point light and receives shadows (ground.vert / ground.frag)
 struct Plane {
 	glm::vec3 position;		// Position of the plane
@@ -657,6 +864,7 @@ struct Plane {
 	{
 		glUseProgram(programID);
 		setFog(programID);
+		setLanterns(programID);
 		glBindVertexArray(vertexArrayID);
 
 		glEnableVertexAttribArray(0);
@@ -904,6 +1112,8 @@ struct MaterialParams {
 	glm::vec4 baseColor;
 	float alphaCutoff;		// fragments with alpha below this are discarded (0 = never)
 	bool doubleSided;
+	GLuint emissiveTexture;		// glTF emissive texture (a white texture if there is none)
+	glm::vec3 emissiveFactor;	// glTF emissiveFactor, (0,0,0) = the material does not glow
 };
 
 // Look up the material of a primitive: base colour texture, colour factor, alpha mode
@@ -914,6 +1124,8 @@ static MaterialParams getPrimitiveMaterial(tinygltf::Model &model, const tinyglt
 	m.baseColor = glm::vec4(1.0f);
 	m.alphaCutoff = 0.0f;
 	m.doubleSided = false;
+	m.emissiveTexture = whiteTexture;
+	m.emissiveFactor = glm::vec3(0.0f);
 
 	if (primitive.material < 0 || primitive.material >= (int)model.materials.size()) return m;
 	const tinygltf::Material &mat = model.materials[primitive.material];
@@ -924,6 +1136,14 @@ static MaterialParams getPrimitiveMaterial(tinygltf::Model &model, const tinyglt
 	if (mat.alphaMode == "MASK")       m.alphaCutoff = (float)mat.alphaCutoff;
 	else if (mat.alphaMode == "BLEND") m.alphaCutoff = 0.5f;	// approximate blending with a cutout
 	m.doubleSided = mat.doubleSided;
+
+	// Emissive: light that the material gives off itself (the lantern's flame)
+	if (mat.emissiveFactor.size() == 3)
+		m.emissiveFactor = glm::vec3((float)mat.emissiveFactor[0], (float)mat.emissiveFactor[1], (float)mat.emissiveFactor[2]);
+	if (mat.emissiveTexture.index >= 0) {
+		GLuint e = getGltfTexture(model, mat.emissiveTexture.index, cache);	// sRGB, so already linear when sampled
+		if (e) m.emissiveTexture = e;
+	}
 
 	const tinygltf::TextureInfo &bct = mat.pbrMetallicRoughness.baseColorTexture;
 	if (bct.index >= 0) {
@@ -959,6 +1179,11 @@ struct Model {
 	GLuint textureSamplerID;
 	GLint baseColorFactorID = -1;
 	GLint alphaCutoffID = -1;
+	GLint emissiveSamplerID = -1;
+	GLint emissiveFactorID = -1;
+	GLint emissiveStrengthID = -1;
+	float emissiveStrength = 0.0f;		// HDR brightness of this asset's emissive texture (0 = does not glow)
+	glm::vec3 lightLocal = glm::vec3(0.0f);		// where this asset's light is, in the file's units (see setLightNode)
 	bool mainPass = false;		// true while drawing with the lit program
 	std::map<int, GLuint> textureCache;
 	GLuint whiteTexture = 0;
@@ -983,6 +1208,8 @@ struct Model {
 		glm::vec4 baseColor = glm::vec4(1.0f);
 		float alphaCutoff = 0.0f;
 		bool doubleSided = false;
+		GLuint emissiveTexture = 0;
+		glm::vec3 emissiveFactor = glm::vec3(0.0f);
 	};
 	std::vector<PrimitiveObject> primitiveObjects;
 
@@ -1177,6 +1404,26 @@ void prepareNodeTransforms()
 		}
 	}
 
+	// Put the asset's light at the centre of the node with this name (the lantern's glass), in the file's
+	// units with the node transforms applied. Without a match it goes 70% of the way up the model.
+	void setLightNode(const char *nodeName)
+	{
+		lightLocal = glm::vec3(0.5f * (boundsMin.x + boundsMax.x), boundsMin.y + 0.7f * (boundsMax.y - boundsMin.y), 0.5f * (boundsMin.z + boundsMax.z));
+		for (size_t n = 0; n < model.nodes.size(); ++n) {
+			const tinygltf::Node &node = model.nodes[n];
+			if (node.name != nodeName || node.mesh < 0) continue;
+			const tinygltf::Primitive &prim = model.meshes[node.mesh].primitives[0];
+			auto it = prim.attributes.find("POSITION");
+			if (it == prim.attributes.end()) continue;
+			const tinygltf::Accessor &a = model.accessors[it->second];
+			if (a.minValues.size() < 3 || a.maxValues.size() < 3) continue;
+			glm::vec3 centre(0.5f * (a.minValues[0] + a.maxValues[0]), 0.5f * (a.minValues[1] + a.maxValues[1]), 0.5f * (a.minValues[2] + a.maxValues[2]));
+			lightLocal = glm::vec3(nodeGlobalTransforms[n] * glm::vec4(centre, 1.0f));
+			return;
+		}
+		std::cerr << "Warning: node '" << nodeName << "' not found, the light goes 70% of the way up" << std::endl;
+	}
+
 	// Width, height and depth in world units (baseScale applied, instance scale not)
 	glm::vec3 worldSize() const { return (boundsMax - boundsMin) * baseScale; }
 
@@ -1225,6 +1472,9 @@ void prepareNodeTransforms()
 		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
 		baseColorFactorID = glGetUniformLocation(programID, "baseColorFactor");
 		alphaCutoffID = glGetUniformLocation(programID, "alphaCutoff");
+		emissiveSamplerID = glGetUniformLocation(programID, "emissiveSampler");
+		emissiveFactorID = glGetUniformLocation(programID, "emissiveFactor");
+		emissiveStrengthID = glGetUniformLocation(programID, "emissiveStrength");
 
 		lightDirectionID = glGetUniformLocation(programID, "lightDirection");
 		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
@@ -1311,6 +1561,8 @@ void prepareNodeTransforms()
 			primitiveObject.baseColor = mp.baseColor;
 			primitiveObject.alphaCutoff = mp.alphaCutoff;
 			primitiveObject.doubleSided = mp.doubleSided;
+			primitiveObject.emissiveTexture = mp.emissiveTexture;
+			primitiveObject.emissiveFactor = mp.emissiveFactor;
 
 			// Record VAO for later use
 			primitiveObject.vbos = vbos;
@@ -1398,6 +1650,11 @@ void prepareNodeTransforms()
 				glBindTexture(GL_TEXTURE_2D, obj.texture);
 				glUniform4fv(baseColorFactorID, 1, glm::value_ptr(obj.baseColor));
 				glUniform1f(alphaCutoffID, obj.alphaCutoff);
+
+				// Emissive texture uses texture unit 2
+				glActiveTexture(GL_TEXTURE2);
+				glBindTexture(GL_TEXTURE_2D, obj.emissiveTexture);
+				glUniform3fv(emissiveFactorID, 1, glm::value_ptr(obj.emissiveFactor));
 				glActiveTexture(GL_TEXTURE0);
 			}
 
@@ -1486,6 +1743,7 @@ void prepareNodeTransforms()
 		{
 			glUseProgram(programID);
 			setFog(programID);
+			setLanterns(programID);
 			mainPass = true;
 			activeNodeMatrixID = nodeMatrixID;
 
@@ -1500,6 +1758,10 @@ void prepareNodeTransforms()
 
 			// Model texture: texture unit 1
 			glUniform1i(textureSamplerID, 1);
+
+			// Emissive texture: texture unit 2 (bound per primitive in drawMesh)
+			glUniform1i(emissiveSamplerID, 2);
+			glUniform1f(emissiveStrengthID, emissiveStrength);
 		}
 	}
 
@@ -1611,6 +1873,7 @@ static const int cloverAttempts = 3;
 static const int mushroomAttempts = 2;
 static const float pondChance = 0.12f;			// chance that a cell has a pond
 static const float lanternChance = 0.12f;
+static const float pondLanternChance = 0.5f;	// chance that a pond has a lantern on its bank
 
 // Size of each asset in world units (width, height, depth), measured in main() once the assets are loaded.
 // These defaults are only used until then.
@@ -1706,7 +1969,9 @@ static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::
 	};
 	auto blockRadius = [&](int type, float scale) {
 		float r = crownRadius(type, scale);
-		return type == ASSET_PINE ? 0.3f * r : r;
+		if (type == ASSET_PINE) return 0.3f * r;		// only the trunk
+		if (type == ASSET_LANTERN) return 0.2f * r;		// only the pole, the arm and lantern hang in the air
+		return r;
 	};
 
 	// Add an instance if it has room: inside the cell (the whole crown, so cells never overlap each other),
@@ -1714,7 +1979,9 @@ static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::
 	auto tryPlace = [&](int type, const glm::vec2 &p, float scale, bool avoidPond) {
 		float crown = crownRadius(type, scale);
 		float block = blockRadius(type, scale);
-		if (!insideCell(p, std::min(crown, 0.35f * cellSize))) return false;
+		// A lantern's arm only reaches about 60 units from its pole, much less than its "crown" (half the largest size)
+		float edge = (type == ASSET_LANTERN) ? 40.0f : std::min(crown, 0.35f * cellSize);
+		if (!insideCell(p, edge)) return false;
 		if (inClearing(p, block)) return false;
 		if (avoidPond && hasPond && glm::distance(p, pondCentre) < pondRadius * 1.25f + block) return false;
 		for (const Placed &o : placed) {
@@ -1736,6 +2003,16 @@ static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::
 		glm::vec2 p = randPointInCell(rng, cellMin, margin);
 		tryPlace(type, p, scale, true);
 	};
+
+	// A lantern on the bank of the pond, so its light and glow are reflected in the water. It goes first, so the
+	// trees are placed around it. The pond in front of the start camera (cell 0, 1) always has one.
+	if (hasPond && ((cx == 0 && cz == 1) || rand01(rng) < pondLanternChance)) {
+		for (int i = 0; i < 16; ++i) {
+			float a = randRange(rng, 0.0f, twoPi);
+			float r = pondRadius * 1.25f + randRange(rng, 25.0f, 50.0f);
+			if (tryPlace(ASSET_LANTERN, pondCentre + r * glm::vec2(cos(a), sin(a)), 1.0f, false)) break;
+		}
+	}
 
 	// Trees first, so everything else is placed around them
 	for (int i = 0; i < treeAttempts; ++i)  attempt(ASSET_PINE, 0.8f, 1.3f);
@@ -1824,6 +2101,26 @@ static void buildDrawLists(const std::vector<PropInstance> &world, const glm::ve
 
 		visible.push_back(q);
 	}
+}
+
+// Every frame: the lights are the lanterns nearest to the camera. A lantern far away has no light left
+// (it is zero beyond lanternRange), so the nearest few are all that is ever needed and nothing pops.
+static void gatherLanternLights(const std::vector<PropInstance> &world, const Model &lantern, const glm::vec3 &eye)
+{
+	struct Candidate { float d2; glm::vec3 pos; };
+	std::vector<Candidate> found;
+	for (const PropInstance &p : world) {
+		if (p.type != ASSET_LANTERN) continue;
+		// The light sits at the lantern's glass: the asset's light position, scaled and placed like the lantern
+		glm::mat4 m = glm::scale(placementMatrix(p), glm::vec3(lantern.baseScale));
+		glm::vec3 pos = glm::vec3(m * glm::vec4(lantern.lightLocal, 1.0f));
+		found.push_back({ glm::dot(pos - eye, pos - eye), pos });
+	}
+	std::sort(found.begin(), found.end(), [](const Candidate &a, const Candidate &b) { return a.d2 < b.d2; });
+
+	lanternLights.clear();
+	for (size_t i = 0; i < found.size() && (int)i < maxLanternLights; ++i)
+		lanternLights.push_back(found[i].pos);
 }
 
 struct MyBot {
@@ -2501,6 +2798,7 @@ struct MyBot {
 		} else {
 			glUseProgram(programID);
 			setFog(programID);
+			setLanterns(programID);
 
 			glm::mat4 mvp = vp * modelMatrix;
 			glm::mat4 lightMVP = lightVP * modelMatrix;
@@ -2626,6 +2924,9 @@ int main(void)
 	ShadowMap shadow;
 	shadow.initialize();
 
+	Bloom bloom;
+	bloom.initialize();
+
 	// Assets: each glTF is loaded once. The second argument is the scale that brings it to its size in the world.
 	Model assets[ASSET_COUNT];
 	assets[ASSET_PINE].initialize("../final_project/model/Pine/Pine_1.gltf", 50.0f);
@@ -2634,6 +2935,12 @@ int main(void)
 	assets[ASSET_MUSHROOM].initialize("../final_project/model/Foliage/Mushroom_Common.gltf", 80.0f);
 	assets[ASSET_GRASS].initialize("../final_project/model/Foliage/Grass_Wispy_Tall.gltf", 50.0f);
 	assets[ASSET_CLOVER].initialize("../final_project/model/Foliage/Clover_1.gltf",50.0f);
+
+	// The lantern glows (its glTF emissive texture, brightness lanternGlow) and carries the light
+	assets[ASSET_LANTERN].emissiveStrength = lanternGlow;
+	assets[ASSET_LANTERN].setLightNode("LanternPole_Lantern");
+	std::cout << "Lantern light at (" << assets[ASSET_LANTERN].lightLocal.x << ", " << assets[ASSET_LANTERN].lightLocal.y
+			  << ", " << assets[ASSET_LANTERN].lightLocal.z << ") in the lantern's own units" << std::endl;
 
 	// Measure the assets, so the generator can space them by their real size
 	const char *assetNames[ASSET_COUNT] = { "pine", "lantern", "rock", "clover", "grass", "mushroom" };
@@ -2729,6 +3036,7 @@ int main(void)
 		glm::mat4 lightVP = lightProjection * lightView;
 
 		buildDrawLists(worldProps, eye_center, getCameraDirection(), lightView, visibleProps, shadowCasters);
+		gatherLanternLights(worldProps, assets[ASSET_LANTERN], eye_center);
 
 		// Pass 1: render shadow casters from the light's point of view
 		shadow.begin();
@@ -2740,8 +3048,8 @@ int main(void)
 		glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
 		shadow.end(fbWidth, fbHeight);
 
-		// Pass 2: render the scene from the camera
-		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		// Pass 2: render the scene from the camera, into the HDR framebuffer (cleared to the fog colour)
+		bloom.begin(fbWidth, fbHeight, displayToHDR(fogColor));
 
 		skybox.position = eye_center;
 		ground.position = glm::vec3(floor(eye_center.x), 0.0f, floor(eye_center.z));
@@ -2755,6 +3063,8 @@ int main(void)
 		stag.render(vp, lightVP, stagMatrix, 2, shadow.depthTextureID, moonDirection);
 		drawProps(assets, visibleProps, vp, lightVP, 2, shadow.depthTextureID, moonDirection);
 
+		// Pass 3: blur the bright parts and draw scene + glow to the window
+		bloom.end();
 
 		// FPS tracking: count frames over a couple of seconds and take the average
 		frames++;
@@ -2765,7 +3075,8 @@ int main(void)
 			fTime = 0;
 
 			std::stringstream stream;
-			stream << std::fixed << std::setprecision(2) << "Final Project | Frames per second (FPS): " << fps;
+			stream << std::fixed << std::setprecision(2) << "Final Project | Frames per second (FPS): " << fps
+				   << " | Bloom: " << (bloomEnabled ? "on" : "off");
 			glfwSetWindowTitle(window, stream.str().c_str());
 		}
 
@@ -2786,6 +3097,7 @@ int main(void)
 		assets[i].cleanup();
 	}
 	shadow.cleanup();
+	bloom.cleanup();
 	ground.cleanup();
 	pond.cleanup();
 	skybox.cleanup();
@@ -2885,6 +3197,22 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action, int mod
 
 	if (key == GLFW_KEY_RIGHT_BRACKET && (action == GLFW_REPEAT || action == GLFW_PRESS))
 		fogEnd = std::min(fogEnd + 50.0f, 1800.0f);
+
+	// Bloom controls: B toggles (compare the frame rate), , and . change the glow, - and = change the exposure
+	if (key == GLFW_KEY_B && action == GLFW_PRESS)
+		bloomEnabled = !bloomEnabled;
+
+	if (key == GLFW_KEY_COMMA && (action == GLFW_REPEAT || action == GLFW_PRESS))
+		bloomStrength = std::max(bloomStrength - 0.05f, 0.0f);
+
+	if (key == GLFW_KEY_PERIOD && (action == GLFW_REPEAT || action == GLFW_PRESS))
+		bloomStrength = std::min(bloomStrength + 0.05f, 3.0f);
+
+	if (key == GLFW_KEY_MINUS && (action == GLFW_REPEAT || action == GLFW_PRESS))
+		exposure = std::max(exposure * 0.97f, 0.1f);
+
+	if (key == GLFW_KEY_EQUAL && (action == GLFW_REPEAT || action == GLFW_PRESS))
+		exposure = std::min(exposure * 1.03f, 5.0f);
 
 	if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
 		glfwSetWindowShouldClose(window, GL_TRUE);
