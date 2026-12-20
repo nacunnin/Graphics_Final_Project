@@ -8,7 +8,7 @@ in vec2 uv;
 uniform sampler2D shadowMap;       // texture unit 0
 uniform sampler2D textureSampler;  // texture unit 1 (glTF base colour)
 
-uniform vec3 lightPosition;
+uniform vec3 lightDirection;   // unit vector from the scene towards the moon
 uniform vec3 lightIntensity;
 uniform vec3 objectColor;          // extra tint, (1,1,1) = none
 uniform vec4 baseColorFactor;      // glTF material baseColorFactor
@@ -16,11 +16,12 @@ uniform float alphaCutoff;         // > 0 for MASK/BLEND materials (leaves etc.)
 
 // Must match depthNear / depthFar in final_project.cpp
 const float DEPTH_NEAR = 1.0;
-const float DEPTH_FAR  = 1000.0;
+const float DEPTH_FAR  = 3600.0;
 
+// The shadow map is orthographic, so its depth is already linear: map 0..1 back to world units
+// along the light direction. DEPTH_NEAR / DEPTH_FAR match depthNear / depthFar in final_project.cpp.
 float linearDepth(float d) {
-    float z = d * 2.0 - 1.0;
-    return 2.0 * DEPTH_NEAR * DEPTH_FAR / (DEPTH_FAR + DEPTH_NEAR - z * (DEPTH_FAR - DEPTH_NEAR));
+	return DEPTH_NEAR + d * (DEPTH_FAR - DEPTH_NEAR);
 }
 
 // 3x3 PCF, same as bot.frag
@@ -30,7 +31,7 @@ float shadowVisibility(vec4 lightSpacePos, float ndl) {
     if (p.z > 1.0 || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) return 1.0;
 
     float receiver = linearDepth(p.z);
-    float bias = mix(3.0, 0.75, ndl);
+    float bias = mix(8.0, 2.0, ndl);
     vec2 texel = 1.0 / vec2(textureSize(shadowMap, 0));
 
     float vis = 0.0;
@@ -75,15 +76,13 @@ void main()
 
     vec3 albedo = texColor.rgb * objectColor;
 
-    vec3 L = lightPosition - worldPosition;
-    float dist2 = dot(L, L);
-    L = normalize(L);
+    vec3 L = lightDirection;                           // parallel moonlight
 
     vec3 N = normalize(worldNormal);
     if (!gl_FrontFacing) N = -N;           // double-sided materials: light the back face correctly
     float ndl = max(dot(N, L), 0.0);
 
-    vec3 radiance = lightIntensity / dist2;            // inverse-square falloff
+    vec3 radiance = lightIntensity;                    // the moon is so far away that its light does not fall off
     vec3 ambient  = vec3(0.04, 0.05, 0.08);            // dim cool fill so shadows are not black
     vec3 colour   = albedo * (ambient + radiance * ndl * shadowVisibility(shadowPosition, ndl));
 

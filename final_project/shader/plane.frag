@@ -5,7 +5,7 @@ in vec3 worldPosition;
 in vec4 lightSpacePos;
 
 uniform sampler2D shadowMap;
-uniform vec3 lightPosition;
+uniform vec3 lightDirection;   // unit vector from the scene towards the moon
 uniform vec3 lightIntensity;
 
 uniform sampler2D groundTexture;   // texture unit 1
@@ -13,11 +13,12 @@ uniform float texScale;           // world units per texture repeat
 
 // Must match depthNear / depthFar in final_project.cpp
 const float DEPTH_NEAR = 1.0;
-const float DEPTH_FAR  = 1000.0;
+const float DEPTH_FAR  = 3600.0;
 
+// The shadow map is orthographic, so its depth is already linear: map 0..1 back to world units
+// along the light direction. DEPTH_NEAR / DEPTH_FAR match depthNear / depthFar in final_project.cpp.
 float linearDepth(float d) {
-	float z = d * 2.0 - 1.0;
-	return 2.0 * DEPTH_NEAR * DEPTH_FAR / (DEPTH_FAR + DEPTH_NEAR - z * (DEPTH_FAR - DEPTH_NEAR));
+	return DEPTH_NEAR + d * (DEPTH_FAR - DEPTH_NEAR);
 }
 
 // 3x3 PCF. Compares in linear (world-unit) depth so the bias means the same thing near and far.
@@ -27,7 +28,7 @@ float shadowVisibility(vec4 lightSpacePos, float ndl) {
 	if (p.z > 1.0 || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) return 1.0;
 
 	float receiver = linearDepth(p.z);
-	float bias = mix(3.0, 0.75, ndl);          // world units, larger at grazing angles
+	float bias = mix(8.0, 2.0, ndl);          // world units, larger at grazing angles
 	vec2 texel = 1.0 / vec2(textureSize(shadowMap, 0));
 
 	float vis = 0.0;
@@ -41,12 +42,10 @@ float shadowVisibility(vec4 lightSpacePos, float ndl) {
 }
 
 vec3 shade(vec3 albedo, vec3 N, vec3 worldPos, vec4 lightSpacePos) {
-	vec3 L = lightPosition - worldPos;
-	float dist2 = dot(L, L);
-	L = normalize(L);
+	vec3 L = lightDirection;                              // parallel moonlight
 	float ndl = max(dot(N, L), 0.0);
 
-	vec3 radiance = lightIntensity / dist2;               // inverse-square falloff
+	vec3 radiance = lightIntensity;                       // the moon is so far away that its light does not fall off
 	vec3 ambient  = vec3(0.04, 0.05, 0.08);               // dim cool fill so shadows are not black
 	vec3 colour   = albedo * (ambient + radiance * ndl * shadowVisibility(lightSpacePos, ndl));
 

@@ -3,7 +3,7 @@
 in vec3 worldPosition;
 in float edge;
 
-uniform vec3 lightPosition;
+uniform vec3 lightDirection;   // unit vector from the scene towards the moon
 uniform vec3 lightIntensity;
 uniform float time;
 
@@ -48,12 +48,10 @@ void main() {
 	vec3 sky     = fogColor * 1.5;                                // the sky is brighter than the horizon fog
 	vec3 colour  = mix(water, sky, k);
 
-	// Glint of the light on the surface
-	vec3 L = lightPosition - worldPosition;
-	float dist2 = dot(L, L);
-	L = normalize(L);
+	// Glint of the moon on the surface
+	vec3 L = lightDirection;
 	vec3 H = normalize(L + V);
-	vec3 glint = lightIntensity / dist2 * pow(max(dot(N, H), 0.0), 300.0) * 4.0;
+	vec3 glint = lightIntensity * pow(max(dot(N, H), 0.0), 300.0) * 4.0;
 	glint = glint / (glint + vec3(1.0));
 	colour += pow(glint, vec3(1.0 / 2.2));
 
