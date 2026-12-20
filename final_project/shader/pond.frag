@@ -3,7 +3,7 @@
 in vec3 worldPosition;
 in float edge;
 
-uniform vec3 lightPosition;
+uniform vec3 lightDirection;   // unit vector from the scene towards the moon
 uniform vec3 lightIntensity;
 uniform float time;
 
@@ -15,15 +15,25 @@ uniform float fogEnd;
 uniform float mistAmount;
 uniform float mistFalloff;
 
+// fogColor and the water tint are display colours. This is the HDR value that the final
+// composite maps back to exactly that colour.
+vec3 toHDR(vec3 displayColour) {
+	vec3 l = min(pow(displayColour, vec3(2.2)), vec3(0.95));
+	return l / (vec3(1.0) - l);
+}
+
 vec3 applyFog(vec3 colour, vec3 worldPos) {
 	float d = distance(worldPos, cameraPos);
 	float t = clamp((d - fogStart) / (fogEnd - fogStart), 0.0, 1.0);
 	float f = t * t * (3.0 - 2.0 * t);
 	float mist = mistAmount * exp(-max(worldPos.y, 0.0) * mistFalloff) * clamp(d / fogEnd, 0.0, 1.0);
-	return mix(colour, fogColor, clamp(max(f, mist), 0.0, 1.0));
+	return mix(colour, toHDR(fogColor), clamp(max(f, mist), 0.0, 1.0));
 }
 
-out vec4 finalColor;
+// HDR output (see bloom_final.frag): the scene, and the parts of it that are brighter than the threshold
+layout(location = 0) out vec4 FragColor;
+layout(location = 1) out vec4 BrightColor;
+const float BLOOM_THRESHOLD = 2.0;
 
 void main() {
 	// Gentle ripples: the water normal is tilted by a few moving sine waves.
@@ -48,18 +58,20 @@ void main() {
 	vec3 sky     = fogColor * 1.5;                                // the sky is brighter than the horizon fog
 	vec3 colour  = mix(water, sky, k);
 
-	// Glint of the light on the surface
-	vec3 L = lightPosition - worldPosition;
-	float dist2 = dot(L, L);
-	L = normalize(L);
+	// Glint of the moon on the surface
+	vec3 L = lightDirection;
 	vec3 H = normalize(L + V);
-	vec3 glint = lightIntensity / dist2 * pow(max(dot(N, H), 0.0), 300.0) * 4.0;
-	glint = glint / (glint + vec3(1.0));
-	colour += pow(glint, vec3(1.0 / 2.2));
+	vec3 glint = lightIntensity * pow(max(dot(N, H), 0.0), 300.0) * 3.0;
+
+	// Everything above was worked out as a display colour, so convert it to HDR and add the glint
+	// on top as real (linear) light. The brightest part of the glint is above the bloom threshold.
+	colour = toHDR(colour) + glint;
 
 	colour = applyFog(colour, worldPosition);
 
 	// Soft shoreline: fade the water out towards the rim so it does not look like a stain
 	float alpha = 1.0 - smoothstep(0.82, 1.0, edge);
-	finalColor = vec4(colour, alpha);
+	float brightness = dot(colour, vec3(0.2126, 0.7152, 0.0722));      // Rec. 709 luminance
+	FragColor = vec4(colour, alpha);
+	BrightColor = (brightness > BLOOM_THRESHOLD) ? vec4(colour, alpha) : vec4(0.0, 0.0, 0.0, alpha);
 }

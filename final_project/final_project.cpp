@@ -25,6 +25,7 @@
 #include <cstring>
 
 #include <random>
+#include <cstdint>
 
 #define BUFFER_OFFSET(i) ((char *)NULL + (i))
 
@@ -49,21 +50,20 @@ static bool firstMouse;
 static float lastX;
 static float lastY;
 
-// lighting control
-const glm::vec3 wave500(0.0f, 255.0f, 146.0f);
-const glm::vec3 wave600(255.0f, 190.0f, 0.0f);
-const glm::vec3 wave700(205.0f, 0.0f, 0.0f);
-static glm::vec3 lightIntensity = 5.0f * (8.0f * wave500 + 15.6f * wave600 + 18.4f * wave700);
-static glm::vec3 lightPosition(200.0f, 500.0f, 0.0f);
+// Lighting: the moon is the light. It is a directional light, so its rays are parallel and do not fall off
+// with distance. The direction is read off the sky texture: the -Z face of the sky cube, centred,
+// 3/4 of the way up the face, which is the cube point (0, 0.5, -1). If the moon in your PNG is somewhere
+// else, compute the direction from its pixel position (see the notes in the report).
+static const glm::vec3 moonDirection = glm::normalize(glm::vec3(0.0f, 0.5f, -1.0f));	// from the scene towards the moon
+static glm::vec3 lightIntensity = glm::vec3(0.55f, 0.65f, 1.0f);	// cool moonlight colour, E / Q change the brightness
 
-// Shadow mapping
-static glm::vec3 lightUp(0, 0, 1);
-static int shadowMapWidth = 1024;
-static int shadowMapHeight = 1024;
-
-static float depthFoV = 120.f;
-static float depthNear = 1.f;
-static float depthFar = 1000.f;
+// Shadow mapping: an orthographic shadow map looking along the moonlight, centred on the camera
+static int shadowMapWidth = 2048;
+static int shadowMapHeight = 2048;
+static const float shadowExtent = 800.0f;		// half-width of the shadow box in world units
+static const float lightDistance = 2000.0f;		// how far the shadow camera sits from the camera's ground point
+static const float depthNear = 1.0f;			// DEPTH_NEAR / DEPTH_FAR in the shaders must match these two
+static const float depthFar = 3600.0f;
 
 // Fog. fogEnd must stay <= (R - 1) * cellSize so nothing pops in (R = cells loaded around the camera).
 // fogColor should match the sky texture's horizon colour (use an eyedropper on the PNG).
@@ -596,7 +596,7 @@ struct Plane {
 	GLuint modelMatrixID;
 	GLuint lightSpaceMatrixID;
 	GLuint shadowMapID;
-	GLuint lightPositionID;
+	GLuint lightDirectionID;
 	GLuint lightIntensityID;
 
 	// Ground texture
@@ -636,7 +636,7 @@ struct Plane {
 		modelMatrixID      = glGetUniformLocation(programID, "modelMatrix");
 		lightSpaceMatrixID = glGetUniformLocation(programID, "lightSpaceMVP");
 		shadowMapID        = glGetUniformLocation(programID, "shadowMap");
-		lightPositionID    = glGetUniformLocation(programID, "lightPosition");
+		lightDirectionID    = glGetUniformLocation(programID, "lightDirection");
 		lightIntensityID   = glGetUniformLocation(programID, "lightIntensity");
 		textureSamplerID   = glGetUniformLocation(programID, "groundTexture");
 		texScaleID         = glGetUniformLocation(programID, "texScale");
@@ -653,7 +653,7 @@ struct Plane {
 		glBindVertexArray(0);
 	}
 
-	void render(glm::mat4 vp, glm::mat4 lightVP, GLuint shadowTexture, glm::vec3 lightPos)
+	void render(glm::mat4 vp, glm::mat4 lightVP, GLuint shadowTexture, glm::vec3 lightDir)
 	{
 		glUseProgram(programID);
 		setFog(programID);
@@ -678,7 +678,7 @@ struct Plane {
 		glUniformMatrix4fv(mvpMatrixID, 1, GL_FALSE, &mvp[0][0]);
 		glUniformMatrix4fv(modelMatrixID, 1, GL_FALSE, &modelMatrix[0][0]);
 		glUniformMatrix4fv(lightSpaceMatrixID, 1, GL_FALSE, &lightMVP[0][0]);
-		glUniform3fv(lightPositionID, 1, &lightPos[0]);
+		glUniform3fv(lightDirectionID, 1, &lightDir[0]);
 		glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
 
 		glActiveTexture(GL_TEXTURE0);
@@ -733,7 +733,7 @@ struct Pond {
 
 	GLuint programID;
 	GLuint vpID, centreID, radiusID, phaseID;
-	GLuint lightPositionID, lightIntensityID, timeID;
+	GLuint lightDirectionID, lightIntensityID, timeID;
 
 	void initialize() {
 		// Triangle fan: vertex 0 is the centre, vertices 1..N are the rim
@@ -785,7 +785,7 @@ struct Pond {
 		centreID         = glGetUniformLocation(programID, "centre");
 		radiusID         = glGetUniformLocation(programID, "radius");
 		phaseID          = glGetUniformLocation(programID, "phase");
-		lightPositionID  = glGetUniformLocation(programID, "lightPosition");
+		lightDirectionID  = glGetUniformLocation(programID, "lightDirection");
 		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
 		timeID           = glGetUniformLocation(programID, "time");
 
@@ -793,7 +793,7 @@ struct Pond {
 	}
 
 	// Draw after the ground and before the opaque props. Ponds do not cast or receive shadows.
-	void render(const glm::mat4 &vp, const std::vector<PondInstance> &ponds, const glm::vec3 &lightPos, float time) {
+	void render(const glm::mat4 &vp, const std::vector<PondInstance> &ponds, const glm::vec3 &lightDir, float time) {
 		if (ponds.empty()) return;
 
 		glUseProgram(programID);
@@ -801,7 +801,7 @@ struct Pond {
 		glBindVertexArray(vertexArrayID);
 
 		glUniformMatrix4fv(vpID, 1, GL_FALSE, &vp[0][0]);
-		glUniform3fv(lightPositionID, 1, &lightPos[0]);
+		glUniform3fv(lightDirectionID, 1, &lightDir[0]);
 		glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
 		glUniform1f(timeID, time);
 
@@ -962,7 +962,7 @@ struct Model {
 	bool mainPass = false;		// true while drawing with the lit program
 	std::map<int, GLuint> textureCache;
 	GLuint whiteTexture = 0;
-	GLuint lightPositionID;
+	GLuint lightDirectionID;
 	GLuint lightIntensityID;
 
 	GLuint nodeMatrixID;
@@ -1146,6 +1146,40 @@ void prepareNodeTransforms()
 }
 
 
+	// Size of the model: the glTF POSITION bounds of every mesh, with the node transforms applied
+	glm::vec3 boundsMin = glm::vec3(0.0f);
+	glm::vec3 boundsMax = glm::vec3(0.0f);
+
+	void computeBounds()
+	{
+		glm::vec3 lo(1e30f), hi(-1e30f);
+		for (size_t n = 0; n < model.nodes.size(); ++n) {
+			const tinygltf::Node &node = model.nodes[n];
+			if (node.mesh < 0) continue;
+			for (const tinygltf::Primitive &prim : model.meshes[node.mesh].primitives) {
+				auto it = prim.attributes.find("POSITION");
+				if (it == prim.attributes.end()) continue;
+				const tinygltf::Accessor &a = model.accessors[it->second];
+				if (a.minValues.size() < 3 || a.maxValues.size() < 3) continue;
+				for (int c = 0; c < 8; ++c) {		// the 8 corners of the box
+					glm::vec3 corner((c & 1) ? a.maxValues[0] : a.minValues[0],
+									 (c & 2) ? a.maxValues[1] : a.minValues[1],
+									 (c & 4) ? a.maxValues[2] : a.minValues[2]);
+					glm::vec3 w = glm::vec3(nodeGlobalTransforms[n] * glm::vec4(corner, 1.0f));
+					lo = glm::min(lo, w);
+					hi = glm::max(hi, w);
+				}
+			}
+		}
+		if (lo.x <= hi.x) {
+			boundsMin = lo;
+			boundsMax = hi;
+		}
+	}
+
+	// Width, height and depth in world units (baseScale applied, instance scale not)
+	glm::vec3 worldSize() const { return (boundsMax - boundsMin) * baseScale; }
+
 	void initialize(const char* filename, float baseScale = 1.0f)
 	{
 		if (!loadModel(model, filename)) {
@@ -1156,6 +1190,7 @@ void prepareNodeTransforms()
 
 		// Calculate glTF node transformations
 		prepareNodeTransforms();
+		computeBounds();
 
 		// Fallback texture for primitives that have none
 		whiteTexture = createWhiteTexture();
@@ -1191,7 +1226,7 @@ void prepareNodeTransforms()
 		baseColorFactorID = glGetUniformLocation(programID, "baseColorFactor");
 		alphaCutoffID = glGetUniformLocation(programID, "alphaCutoff");
 
-		lightPositionID = glGetUniformLocation(programID, "lightPosition");
+		lightDirectionID = glGetUniformLocation(programID, "lightDirection");
 		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
 		objectColorID = glGetUniformLocation(programID, "objectColor");
 
@@ -1437,7 +1472,7 @@ void prepareNodeTransforms()
 
 	// Set up the program and the per-pass state once, then call drawInstance() for every copy.
 	// pass 1 = depth from the light (shadow map), pass 2 = lit scene from the camera
-	void beginPass(int pass, GLuint shadowTexture, glm::vec3 lightPos)
+	void beginPass(int pass, GLuint shadowTexture, glm::vec3 lightDir)
 	{
 		if (!loaded) return;
 
@@ -1454,7 +1489,7 @@ void prepareNodeTransforms()
 			mainPass = true;
 			activeNodeMatrixID = nodeMatrixID;
 
-			glUniform3fv(lightPositionID, 1, &lightPos[0]);
+			glUniform3fv(lightDirectionID, 1, &lightDir[0]);
 			glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
 			glUniform3f(objectColorID, 1.0f, 1.0f, 1.0f);
 
@@ -1540,18 +1575,254 @@ static glm::mat4 placementMatrix(const PropInstance &p) {
 // Draw every prop, grouped by asset so each asset's program and light state is set once per pass
 static void drawProps(Model *assets, const std::vector<PropInstance> &props,
 					  const glm::mat4 &vp, const glm::mat4 &lightVP,
-					  int pass, GLuint shadowTexture, const glm::vec3 &lightPos)
+					  int pass, GLuint shadowTexture, const glm::vec3 &lightDir)
 {
 	for (int t = 0; t < ASSET_COUNT; ++t) {
 		bool begun = false;
 		for (const PropInstance &p : props) {
 			if (p.type != t) continue;
 			if (!begun) {
-				assets[t].beginPass(pass, shadowTexture, lightPos);
+				assets[t].beginPass(pass, shadowTexture, lightDir);
 				begun = true;
 			}
 			assets[t].drawInstance(vp, lightVP, placementMatrix(p));
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Infinite scene. The world is a grid of square cells. Everything in a cell comes from a hash of its
+// integer coordinates, so a cell always looks the same and nothing has to be stored or recycled:
+// when the camera enters a new cell the cells around it are simply generated again.
+// ---------------------------------------------------------------------------
+static const float cellSize = 300.0f;			// world units
+static const int cellRadius = 4;				// R: cells loaded around the camera in each direction (9 x 9 cells)
+												// fogEnd must stay <= (cellRadius - 1) * cellSize, so nothing pops in
+static const uint32_t worldSeed = 1337u;		// change it for a different world
+
+// Density and spacing tuning. Spacing comes from the real size of each asset (measured from its glTF when
+// it loads, see assetSize), so these numbers do not depend on the units of the model files.
+static const float treeSpacing = 1.3f;			// distance between tree centres in units of "both crown radii": 1 = crowns just touch
+static const float propSpacing = 1.2f;			// the same for everything else (rocks, plants, lanterns)
+static const int treeAttempts = 5;				// placement attempts per cell. The spacing rule rejects some of them,
+static const int rockAttempts = 2;				// so these are upper limits and the real counts are lower.
+static const int grassAttempts = 4;
+static const int cloverAttempts = 3;
+static const int mushroomAttempts = 2;
+static const float pondChance = 0.12f;			// chance that a cell has a pond
+static const float lanternChance = 0.12f;
+
+// Size of each asset in world units (width, height, depth), measured in main() once the assets are loaded.
+// These defaults are only used until then.
+static glm::vec3 assetSize[ASSET_COUNT] = {
+	glm::vec3(120.0f, 450.0f, 120.0f),	// pine
+	glm::vec3(30.0f, 60.0f, 30.0f),		// lantern
+	glm::vec3(50.0f, 35.0f, 50.0f),		// rock
+	glm::vec3(30.0f, 10.0f, 30.0f),		// clover
+	glm::vec3(40.0f, 30.0f, 40.0f),		// grass
+	glm::vec3(25.0f, 25.0f, 25.0f),		// mushroom
+};
+
+// The stag stands in a clearing, so nothing is generated on top of it
+static const glm::vec2 kStagClearingCentre(-150.0f, -250.0f);
+static const float kStagClearingRadius = 220.0f;
+
+// Draw distance per asset type. Between fadeStart and maxDist the instance shrinks to nothing, so
+// small props that are drawn over a shorter range than the fog does not hide still never pop.
+struct DrawRange { float fadeStart; float maxDist; };
+static const DrawRange kDrawRange[ASSET_COUNT] = {
+	{ 1.0e8f, 2.0e8f },		// pine: always drawn, the fog hides the edge
+	{ 1.0e8f, 2.0e8f },		// lantern
+	{ 550.0f, 700.0f },		// rock
+	{ 350.0f, 500.0f },		// clover
+	{ 350.0f, 500.0f },		// grass
+	{ 350.0f, 500.0f },		// mushroom
+};
+// Only larger props are drawn into the shadow map
+static const bool kCastsShadow[ASSET_COUNT] = { true, true, true, false, false, false };
+
+static float rand01(std::mt19937 &rng) {
+	return (rng() >> 8) * (1.0f / 16777216.0f);
+}
+
+static float randRange(std::mt19937 &rng, float lo, float hi) {
+	return lo + (hi - lo) * rand01(rng);
+}
+
+// Random point inside a cell, at least 'margin' from its edges
+static glm::vec2 randPointInCell(std::mt19937 &rng, const glm::vec2 &cellMin, float margin) {
+	float x = randRange(rng, margin, cellSize - margin);
+	float z = randRange(rng, margin, cellSize - margin);
+	return cellMin + glm::vec2(x, z);
+}
+
+// Generate one cell. Everything stays inside the cell, so cells do not depend on each other.
+// Placement is "dart throwing": pick a random spot and keep it only if it has enough room.
+static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::vector<PondInstance> &ponds)
+{
+	std::seed_seq seed{ (uint32_t)cx, (uint32_t)cz, worldSeed };
+	std::mt19937 rng(seed);
+
+	const glm::vec2 cellMin(cx * cellSize, cz * cellSize);
+	const glm::vec2 cellCentre = cellMin + glm::vec2(0.5f * cellSize);
+	const float twoPi = glm::two_pi<float>();
+
+	auto inClearing = [&](const glm::vec2 &p, float pad) {
+		return glm::distance(p, kStagClearingCentre) < kStagClearingRadius + pad;
+	};
+	auto insideCell = [&](const glm::vec2 &p, float margin) {
+		return p.x >= cellMin.x + margin && p.x <= cellMin.x + cellSize - margin &&
+			   p.y >= cellMin.y + margin && p.y <= cellMin.y + cellSize - margin;
+	};
+
+	// --- Pond: at most one per cell. Cell (0, 1) always has one, in front of the start camera. ---
+	float pondRoll = rand01(rng);
+	bool hasPond = (cx == 0 && cz == 1) || pondRoll < pondChance;
+	glm::vec2 pondCentre(0.0f);
+	float pondRadius = 0.0f;
+	if (hasPond) {
+		pondRadius = randRange(rng, 60.0f, 95.0f);
+		float extent = pondRadius * 1.25f;						// the shoreline wobble reaches about 1.21 x radius
+		float jitter = glm::max(0.0f, 0.5f * cellSize - extent - 5.0f);
+		float jx = randRange(rng, -jitter, jitter);
+		float jz = randRange(rng, -jitter, jitter);
+		float phase = randRange(rng, 0.0f, twoPi);
+		pondCentre = cellCentre + glm::vec2(jx, jz);
+		if (inClearing(pondCentre, extent)) {
+			hasPond = false;
+		} else {
+			ponds.push_back({ glm::vec3(pondCentre.x, pondY, pondCentre.y), pondRadius, phase });
+		}
+	}
+
+	// What has been placed in this cell so far, for the spacing rule
+	struct Placed { glm::vec2 p; int type; float crown; float block; };
+	std::vector<Placed> placed;
+
+	// crown = how far an instance spreads, block = how much ground it keeps free around its centre.
+	// Plants may grow under a tree's crown, so for a tree only the trunk (30% of the crown) blocks them.
+	auto crownRadius = [&](int type, float scale) {
+		return 0.5f * std::max(assetSize[type].x, assetSize[type].z) * scale;
+	};
+	auto blockRadius = [&](int type, float scale) {
+		float r = crownRadius(type, scale);
+		return type == ASSET_PINE ? 0.3f * r : r;
+	};
+
+	// Add an instance if it has room: inside the cell (the whole crown, so cells never overlap each other),
+	// outside the clearing and the water, and far enough from everything already placed.
+	auto tryPlace = [&](int type, const glm::vec2 &p, float scale, bool avoidPond) {
+		float crown = crownRadius(type, scale);
+		float block = blockRadius(type, scale);
+		if (!insideCell(p, std::min(crown, 0.35f * cellSize))) return false;
+		if (inClearing(p, block)) return false;
+		if (avoidPond && hasPond && glm::distance(p, pondCentre) < pondRadius * 1.25f + block) return false;
+		for (const Placed &o : placed) {
+			float need = (type == ASSET_PINE && o.type == ASSET_PINE)
+				? (crown + o.crown) * treeSpacing
+				: (block + o.block) * propSpacing;
+			if (glm::distance(p, o.p) < need) return false;
+		}
+		placed.push_back({ p, type, crown, block });
+		float yaw = randRange(rng, 0.0f, twoPi);
+		props.push_back({ type, glm::vec3(p.x, 0.0f, p.y), yaw, scale });
+		return true;
+	};
+
+	// One placement attempt at a random spot in the cell
+	auto attempt = [&](int type, float scaleLo, float scaleHi) {
+		float scale = randRange(rng, scaleLo, scaleHi);
+		float margin = std::min(crownRadius(type, scale), 0.35f * cellSize);
+		glm::vec2 p = randPointInCell(rng, cellMin, margin);
+		tryPlace(type, p, scale, true);
+	};
+
+	// Trees first, so everything else is placed around them
+	for (int i = 0; i < treeAttempts; ++i)  attempt(ASSET_PINE, 0.8f, 1.3f);
+	for (int i = 0; i < rockAttempts; ++i)  attempt(ASSET_ROCK, 0.6f, 1.4f);
+
+	// Rocks on the bank of the pond, just outside the shoreline wobble
+	if (hasPond) {
+		int bankRocks = 3 + (int)randRange(rng, 0.0f, 2.99f);		// 3 to 5
+		for (int i = 0; i < bankRocks; ++i) {
+			float a = randRange(rng, 0.0f, twoPi);
+			float r = pondRadius * randRange(rng, 1.3f, 1.4f);
+			float scale = randRange(rng, 0.5f, 1.1f);
+			tryPlace(ASSET_ROCK, pondCentre + r * glm::vec2(cos(a), sin(a)), scale, false);
+		}
+	}
+
+	// Ground cover
+	for (int i = 0; i < grassAttempts; ++i)  attempt(ASSET_GRASS, 0.8f, 1.3f);
+	for (int i = 0; i < cloverAttempts; ++i) attempt(ASSET_CLOVER, 0.8f, 1.3f);
+
+	// Mushrooms, usually at the foot of a tree
+	std::vector<Placed> trees;
+	for (const Placed &o : placed) if (o.type == ASSET_PINE) trees.push_back(o);
+	for (int i = 0; i < mushroomAttempts; ++i) {
+		if (trees.empty()) {
+			attempt(ASSET_MUSHROOM, 0.8f, 1.3f);
+			continue;
+		}
+		int t = std::min((int)(rand01(rng) * trees.size()), (int)trees.size() - 1);
+		float a = randRange(rng, 0.0f, twoPi);
+		float r = trees[t].crown * randRange(rng, 0.35f, 0.8f);
+		float scale = randRange(rng, 0.8f, 1.3f);
+		tryPlace(ASSET_MUSHROOM, trees[t].p + r * glm::vec2(cos(a), sin(a)), scale, true);
+	}
+
+	// A lantern now and then
+	float lanternRoll = rand01(rng);
+	glm::vec2 lanternPos = randPointInCell(rng, cellMin, 30.0f);
+	if (lanternRoll < lanternChance) {
+		tryPlace(ASSET_LANTERN, lanternPos, 1.0f, true);
+	}
+}
+
+// Generate all cells within cellRadius of the camera's cell
+static void loadCells(int camCellX, int camCellZ, std::vector<PropInstance> &props, std::vector<PondInstance> &ponds)
+{
+	props.clear();
+	ponds.clear();
+	for (int dz = -cellRadius; dz <= cellRadius; ++dz) {
+		for (int dx = -cellRadius; dx <= cellRadius; ++dx) {
+			generateCell(camCellX + dx, camCellZ + dz, props, ponds);
+		}
+	}
+}
+
+// Every frame: decide what is actually drawn from the loaded cells.
+//  - small props shrink away over their draw range (see kDrawRange)
+//  - the shadow list only has larger props inside the shadow box, including ones behind the camera
+//  - the main list also skips far props that are clearly behind the camera
+static void buildDrawLists(const std::vector<PropInstance> &world, const glm::vec3 &eye, const glm::vec3 &forward,
+						   const glm::mat4 &lightView,
+						   std::vector<PropInstance> &visible, std::vector<PropInstance> &shadowCasters)
+{
+	visible.clear();
+	shadowCasters.clear();
+
+	for (const PropInstance &p : world) {
+		glm::vec3 toProp = p.position - eye;
+		float dist = glm::length(glm::vec2(toProp.x, toProp.z));
+
+		const DrawRange &range = kDrawRange[p.type];
+		float scale = p.scale * (1.0f - glm::smoothstep(range.fadeStart, range.maxDist, dist));
+		if (scale < 0.02f) continue;
+
+		PropInstance q = p;
+		q.scale = scale;
+
+		// The shadow box is long along the ground towards the moon (about 1800 units), so test in light space
+		glm::vec4 l = lightView * glm::vec4(p.position, 1.0f);
+		if (kCastsShadow[p.type] && fabs(l.x) < shadowExtent + 100.0f && fabs(l.y) < shadowExtent + 100.0f) {
+			shadowCasters.push_back(q);
+		}
+
+		// Far and clearly behind the camera: skip. Nothing near the camera is ever skipped.
+		if (dist > 400.0f && glm::dot(glm::normalize(toProp), forward) < -0.3f) continue;
+
+		visible.push_back(q);
 	}
 }
 
@@ -1565,7 +1836,7 @@ struct MyBot {
 	GLuint nodeMatrixID;
 	GLuint skinnedID;
 	GLuint shadowMapID;
-	GLuint lightPositionID;
+	GLuint lightDirectionID;
 	GLuint lightIntensityID;
 	GLuint objectColorID;
 	GLuint programID;
@@ -2020,7 +2291,7 @@ struct MyBot {
 		nodeMatrixID = glGetUniformLocation(programID, "nodeMatrix");
 		skinnedID = glGetUniformLocation(programID, "skinned");
 		shadowMapID = glGetUniformLocation(programID, "shadowMap");
-		lightPositionID = glGetUniformLocation(programID, "lightPosition");
+		lightDirectionID = glGetUniformLocation(programID, "lightDirection");
 		lightIntensityID = glGetUniformLocation(programID, "lightIntensity");
 		objectColorID = glGetUniformLocation(programID, "objectColor");
 		textureSamplerID = glGetUniformLocation(programID, "textureSampler");
@@ -2210,7 +2481,7 @@ struct MyBot {
 	}
 
 	// pass 1 = depth from the light (shadow map), pass 2 = lit scene from the camera
-	void render(glm::mat4 vp, glm::mat4 lightVP, glm::mat4 modelMatrix, int pass, GLuint shadowTexture, glm::vec3 lightPos) {
+	void render(glm::mat4 vp, glm::mat4 lightVP, glm::mat4 modelMatrix, int pass, GLuint shadowTexture, glm::vec3 lightDir) {
 		if (!loaded) return;
 
 		// Joint matrices for linear blend skinning (as in lab 4)
@@ -2242,7 +2513,7 @@ struct MyBot {
 			glUniformMatrix4fv(jointMatricesID, jointCount, GL_FALSE, glm::value_ptr(skinObject.jointMatrices[0]));
 
 			// Set light data
-			glUniform3fv(lightPositionID, 1, &lightPos[0]);
+			glUniform3fv(lightDirectionID, 1, &lightDir[0]);
 			glUniform3fv(lightIntensityID, 1, &lightIntensity[0]);
 			glUniform3f(objectColorID, 1.0f, 1.0f, 1.0f);
 
@@ -2349,13 +2620,8 @@ int main(void)
 	Plane ground;
 	ground.initialize(glm::vec3(0.0f),glm::vec3(1000.0f,1.0f,1000.0f), "../final_project/ground.png", 250.0f);
 
-	// Ponds: hand placed for now. The cell generator will produce these later.
 	Pond pond;
 	pond.initialize();
-	std::vector<PondInstance> ponds = {
-		{ glm::vec3(  60.0f, pondY, 500.0f), 110.0f, 0.0f },
-		{ glm::vec3(-380.0f, pondY, 150.0f),  90.0f, 2.1f },
-	};
 
 	ShadowMap shadow;
 	shadow.initialize();
@@ -2369,29 +2635,24 @@ int main(void)
 	assets[ASSET_GRASS].initialize("../final_project/model/Foliage/Grass_Wispy_Tall.gltf", 50.0f);
 	assets[ASSET_CLOVER].initialize("../final_project/model/Foliage/Clover_1.gltf",50.0f);
 
-
-	// Instances: hand placed for now. A cell generator will fill this list for the infinite scene.
-	std::vector<PropInstance> props = {
-		{ ASSET_PINE,    glm::vec3(-200.0f, 0.0f, -500.0f), glm::radians(0.0f),   1.0f },
-		{ ASSET_PINE,    glm::vec3( 250.0f, 0.0f, -650.0f), glm::radians(70.0f),  1.2f },
-		{ ASSET_PINE,    glm::vec3(-450.0f, 0.0f, -300.0f), glm::radians(200.0f), 0.8f },
-		{ ASSET_PINE,    glm::vec3( 400.0f, 0.0f, -200.0f), glm::radians(130.0f), 1.0f },
-		{ ASSET_LANTERN, glm::vec3( -50.0f, 0.0f,  -50.0f), glm::radians(45.0f),  1.0f },
-		{ASSET_ROCK, glm::vec3(100.0f,0.0f,-300.0f),glm::radians(0.0f),   1.0f },
-		{ASSET_CLOVER, glm::vec3(350.0f, 0.0f, 350.0f), glm::radians(0.0f),   1.0f },
-		{ASSET_GRASS, glm::vec3(400.0f, 0.0f, 350.0f), glm::radians(0.0f),   1.0f },
-		{ASSET_MUSHROOM, glm::vec3(350.0f, 0.0f, -200.0f), glm::radians(0.0f),   1.0f },
-	};
-
-
-	// Rocks around the first pond's bank
-	for (int i = 0; i < 7; ++i) {
-		float a = glm::two_pi<float>() * i / 7.0f + 0.4f;
-		float r = ponds[0].radius * 1.35f;
-		props.push_back({ ASSET_ROCK,
-			glm::vec3(ponds[0].centre.x + r * cos(a), 0.0f, ponds[0].centre.z + r * sin(a)),
-			a * 3.0f, 0.7f + 0.15f * (i % 3) });
+	// Measure the assets, so the generator can space them by their real size
+	const char *assetNames[ASSET_COUNT] = { "pine", "lantern", "rock", "clover", "grass", "mushroom" };
+	for (int t = 0; t < ASSET_COUNT; ++t) {
+		glm::vec3 size = assets[t].worldSize();
+		if (size.x > 0.0f && size.z > 0.0f) assetSize[t] = size;
+		std::cout << "Asset size (world units) " << assetNames[t] << ": "
+				  << assetSize[t].x << " x " << assetSize[t].y << " x " << assetSize[t].z << std::endl;
 	}
+
+
+	// The world: generated cell by cell around the camera (see generateCell). The lists are rebuilt when the
+	// camera enters a new cell; the draw lists are rebuilt every frame from them.
+	std::vector<PropInstance> worldProps;
+	std::vector<PondInstance> worldPonds;
+	std::vector<PropInstance> visibleProps;
+	std::vector<PropInstance> shadowCasters;
+	bool cellsLoaded = false;
+	int loadedCellX = 0, loadedCellZ = 0;
 
 	MyBot stag;
 	stag.initialize("../final_project/model/Stag/stag.gltf");
@@ -2440,23 +2701,40 @@ int main(void)
 			stag.update(time);
 		}
 
+		// Infinite scene: generate the cells around the camera when it enters a new cell
+		int camCellX = (int)floor(eye_center.x / cellSize);
+		int camCellZ = (int)floor(eye_center.z / cellSize);
+		if (!cellsLoaded || camCellX != loadedCellX || camCellZ != loadedCellZ) {
+			loadCells(camCellX, camCellZ, worldProps, worldPonds);
+			loadedCellX = camCellX;
+			loadedCellZ = camCellZ;
+			cellsLoaded = true;
+		}
+
 		viewMatrix = glm::lookAt(eye_center, lookat, up);
 		glm::mat4 vp = projectionMatrix * viewMatrix;
 
-		// Light matrices (point light looking straight down, as in lab 3)
-		glm::mat4 lightView = glm::lookAt(
-			lightPosition,
-			lightPosition + glm::vec3(0.0f, -1.0f, 0.0f),
-			glm::vec3(0.0f, 0.0f, -1.0f)
-		);
-		glm::mat4 lightProjection = glm::perspective(glm::radians(depthFoV), 1.0f, depthNear, depthFar);
+		// Shadow camera: orthographic, looking along the moonlight, centred on the camera
+		glm::vec3 lightUpVector = (fabs(moonDirection.y) > 0.99f) ? glm::vec3(0.0f, 0.0f, -1.0f) : glm::vec3(0.0f, 1.0f, 0.0f);
+		glm::mat4 lightView0 = glm::lookAt(moonDirection * lightDistance, glm::vec3(0.0f), lightUpVector);
+		glm::vec4 shadowCentre = lightView0 * glm::vec4(eye_center.x, 0.0f, eye_center.z, 1.0f);
+		float texelSize = 2.0f * shadowExtent / shadowMapWidth;
+		// Snap to whole shadow texels so the shadows do not shimmer when the camera moves.
+		// The last term keeps the depth range centred on the camera, however far it has walked.
+		glm::vec3 shift(-glm::round(shadowCentre.x / texelSize) * texelSize,
+						-glm::round(shadowCentre.y / texelSize) * texelSize,
+						-lightDistance - shadowCentre.z);
+		glm::mat4 lightView = glm::translate(glm::mat4(1.0f), shift) * lightView0;
+		glm::mat4 lightProjection = glm::ortho(-shadowExtent, shadowExtent, -shadowExtent, shadowExtent, depthNear, depthFar);
 		glm::mat4 lightVP = lightProjection * lightView;
+
+		buildDrawLists(worldProps, eye_center, getCameraDirection(), lightView, visibleProps, shadowCasters);
 
 		// Pass 1: render shadow casters from the light's point of view
 		shadow.begin();
-		stag.render(vp, lightVP, stagMatrix, 1, shadow.depthTextureID, lightPosition);
+		stag.render(vp, lightVP, stagMatrix, 1, shadow.depthTextureID, moonDirection);
 
-		drawProps(assets, props, vp, lightVP, 1, shadow.depthTextureID, lightPosition);
+		drawProps(assets, shadowCasters, vp, lightVP, 1, shadow.depthTextureID, moonDirection);
 
 		int fbWidth, fbHeight;
 		glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
@@ -2472,10 +2750,10 @@ int main(void)
 		skybox.render(vp);
 		glDepthMask(GL_TRUE);
 
-		ground.render(vp, lightVP, shadow.depthTextureID, lightPosition);
-		pond.render(vp, ponds, lightPosition, (float)glfwGetTime());
-		stag.render(vp, lightVP, stagMatrix, 2, shadow.depthTextureID, lightPosition);
-		drawProps(assets, props, vp, lightVP, 2, shadow.depthTextureID, lightPosition);
+		ground.render(vp, lightVP, shadow.depthTextureID, moonDirection);
+		pond.render(vp, worldPonds, moonDirection, (float)glfwGetTime());
+		stag.render(vp, lightVP, stagMatrix, 2, shadow.depthTextureID, moonDirection);
+		drawProps(assets, visibleProps, vp, lightVP, 2, shadow.depthTextureID, moonDirection);
 
 
 		// FPS tracking: count frames over a couple of seconds and take the average
@@ -2584,18 +2862,12 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action, int mod
 
 	lookat = eye_center + getCameraDirection();
 
-	// Light controls (from lab 3)
-	// if (key == GLFW_KEY_W && (action == GLFW_REPEAT || action == GLFW_PRESS))
-	// 	lightPosition.z -= 20.0f;
-	//
-	// if (key == GLFW_KEY_S && (action == GLFW_REPEAT || action == GLFW_PRESS))
-	// 	lightPosition.z += 20.0f;
-	//
-	// if (key == GLFW_KEY_E && (action == GLFW_REPEAT || action == GLFW_PRESS))
-	// 	lightIntensity *= 2.0f;
-	//
-	// if (key == GLFW_KEY_Q && (action == GLFW_REPEAT || action == GLFW_PRESS))
-	// 	lightIntensity *= 0.5f;
+	// Light controls: E / Q make the moonlight brighter / dimmer
+	if (key == GLFW_KEY_E && (action == GLFW_REPEAT || action == GLFW_PRESS))
+		lightIntensity *= 1.05f;
+
+	if (key == GLFW_KEY_Q && (action == GLFW_REPEAT || action == GLFW_PRESS))
+		lightIntensity *= 0.95f;
 
 	// Animation controls (from lab 4)
 	if (key == GLFW_KEY_SPACE && action == GLFW_PRESS)
