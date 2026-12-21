@@ -32,6 +32,7 @@
 #include <atomic>
 #include <memory>
 #include <chrono>
+#include <functional>
 #include "raytracer.h"
 
 #define BUFFER_OFFSET(i) ((char *)NULL + (i))
@@ -3172,6 +3173,92 @@ struct MyBot {
 		updateSkinning(nodeTransforms);
 	}
 
+	// The stag in its current pose (the last update() call) as triangles for the ray tracer, in its own space: the
+	// same linear blend skinning that the vertex shader does, done on the CPU. The caller places it with the stag's
+	// matrix. Skinned meshes follow the joint matrices; the others (the horns) their node's transform.
+	std::shared_ptr<RTMesh> buildPosedRTMesh() const
+	{
+		auto mesh = std::make_shared<RTMesh>();
+		if (!loaded || skinObjects.empty()) return mesh;
+		const std::vector<glm::mat4> &joints = skinObjects[0].jointMatrices;
+
+		std::function<void(int)> visit = [&](int nodeIndex) {
+			const tinygltf::Node &node = model.nodes[nodeIndex];
+			if (node.mesh >= 0 && node.mesh < (int)model.meshes.size()) {
+				for (const tinygltf::Primitive &prim : model.meshes[node.mesh].primitives) {
+					auto pit = prim.attributes.find("POSITION");
+					if (prim.indices < 0 || pit == prim.attributes.end()) continue;
+					if (prim.mode != TINYGLTF_MODE_TRIANGLES && prim.mode != -1) continue;
+					const tinygltf::Accessor &pa = model.accessors[pit->second];
+					if (pa.componentType != TINYGLTF_COMPONENT_TYPE_FLOAT || pa.type != TINYGLTF_TYPE_VEC3) continue;
+					const tinygltf::BufferView &pv = model.bufferViews[pa.bufferView];
+					const unsigned char *pdata = model.buffers[pv.buffer].data.data() + pv.byteOffset + pa.byteOffset;
+					size_t pstride = pa.ByteStride(pv);
+
+					// Joints and weights (only for skinned nodes)
+					const unsigned char *jdata = nullptr, *wdata = nullptr;
+					size_t jstride = 0, wstride = 0;
+					int jtype = 0, wtype = 0;
+					if (node.skin >= 0) {
+						auto jit = prim.attributes.find("JOINTS_0"), wit = prim.attributes.find("WEIGHTS_0");
+						if (jit == prim.attributes.end() || wit == prim.attributes.end()) continue;
+						const tinygltf::Accessor &ja = model.accessors[jit->second], &wa = model.accessors[wit->second];
+						const tinygltf::BufferView &jv = model.bufferViews[ja.bufferView], &wv = model.bufferViews[wa.bufferView];
+						jdata = model.buffers[jv.buffer].data.data() + jv.byteOffset + ja.byteOffset;
+						wdata = model.buffers[wv.buffer].data.data() + wv.byteOffset + wa.byteOffset;
+						jstride = ja.ByteStride(jv); wstride = wa.ByteStride(wv);
+						jtype = ja.componentType; wtype = wa.componentType;
+					}
+
+					// Every vertex of the primitive, moved to where the skeleton puts it
+					std::vector<glm::vec3> posed(pa.count);
+					for (size_t i = 0; i < pa.count; ++i) {
+						const float *f = reinterpret_cast<const float *>(pdata + i * pstride);
+						glm::vec4 p(f[0], f[1], f[2], 1.0f);
+						if (node.skin >= 0) {
+							int j[4]; float w[4];
+							for (int k = 0; k < 4; ++k) {
+								if (jtype == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) j[k] = jdata[i * jstride + k];
+								else j[k] = reinterpret_cast<const unsigned short *>(jdata + i * jstride)[k];
+								if (wtype == TINYGLTF_COMPONENT_TYPE_FLOAT) w[k] = reinterpret_cast<const float *>(wdata + i * wstride)[k];
+								else if (wtype == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) w[k] = wdata[i * wstride + k] / 255.0f;
+								else w[k] = reinterpret_cast<const unsigned short *>(wdata + i * wstride)[k] / 65535.0f;
+							}
+							glm::mat4 skin(0.0f);
+							for (int k = 0; k < 4; ++k)
+								if (w[k] > 0.0f && j[k] < (int)joints.size()) skin += w[k] * joints[j[k]];
+							posed[i] = glm::vec3(skin * p);
+						} else {
+							posed[i] = glm::vec3(nodeGlobalTransforms[nodeIndex] * p);
+						}
+					}
+
+					const tinygltf::Accessor &ia = model.accessors[prim.indices];
+					const tinygltf::BufferView &iv = model.bufferViews[ia.bufferView];
+					const unsigned char *idata = model.buffers[iv.buffer].data.data() + iv.byteOffset + ia.byteOffset;
+					size_t istride = ia.ByteStride(iv);
+					auto index = [&](size_t i) -> size_t {
+						const unsigned char *q = idata + i * istride;
+						if (ia.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) return *q;
+						if (ia.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) return *reinterpret_cast<const unsigned short *>(q);
+						return *reinterpret_cast<const unsigned int *>(q);
+					};
+					for (size_t i = 0; i + 2 < ia.count; i += 3) {
+						size_t a = index(i), b = index(i + 1), c = index(i + 2);
+						if (a >= posed.size() || b >= posed.size() || c >= posed.size()) continue;
+						if (glm::length(glm::cross(posed[b] - posed[a], posed[c] - posed[a])) < 1e-9f) continue;
+						mesh->prims.push_back(RTPrim::triangle(posed[a], posed[b], posed[c], glm::vec3(0.5f)));
+					}
+				}
+			}
+			for (int child : node.children) visit(child);
+		};
+		const tinygltf::Scene &scene = model.scenes[model.defaultScene];
+		for (int root : scene.nodes) visit(root);
+		mesh->finish();
+		return mesh;
+	}
+
 	int lastAnimationShown = -1;
 
 	bool loadModel(tinygltf::Model &model, const char *filename) {
@@ -3625,6 +3712,8 @@ static const glm::vec3 kRTPineColour(0.035f, 0.075f, 0.05f);					// albedo: abou
 static const glm::vec3 kRTRockColour(0.22f, 0.22f, 0.24f);
 static const glm::vec3 kRTLanternColour(0.10f, 0.08f, 0.06f);
 static const glm::vec3 kRTStagColour(0.30f, 0.20f, 0.12f);
+static const float kRTStagMeshRange = 1000.0f;			// stags closer than this get their real triangles in the ray tracer
+static const int kRTStagMeshMax = 6;					// at most this many (the posing and the BVH take a few milliseconds each)
 
 // ---------------------------------------------------------------------------
 // Building the scene from the generated cells
@@ -4031,7 +4120,25 @@ int main(void)
 				// Start the next ray traced image with the camera as it is now
 				RTFrame job;
 				job.scene = rtScene;
-				for (StagBehaviour *b : visibleStags) addStagPrims(*b, job.dynamicPrims);
+				// The stags: real triangles in their current pose for the ones near the camera (skinned on the CPU),
+				// the three ellipsoids for the ones further away, which are mostly fog anyway
+				int stagMeshes = 0;
+				for (StagBehaviour *b : visibleStags) {
+					glm::vec2 d = b->position - glm::vec2(eye_center.x, eye_center.z);
+					if (glm::dot(d, d) < kRTStagMeshRange * kRTStagMeshRange && stagMeshes < kRTStagMeshMax) {
+						stag.update(b->clip(), b->clipTime);
+						std::shared_ptr<RTMesh> mesh = stag.buildPosedRTMesh();
+						static bool told = false;
+						if (!told) { told = true; std::cout << "Ray tracer stag triangles: " << mesh->prims.size() << std::endl; }
+						if (!mesh->prims.empty()) {
+							job.dynamicPrims.push_back(RTPrim::instance(mesh.get(), b->matrix(), kRTStagColour, 0.0f));
+							job.dynamicMeshes.push_back(std::move(mesh));
+							++stagMeshes;
+							continue;
+						}
+					}
+					addStagPrims(*b, job.dynamicPrims);
+				}
 				job.width = (rtFbW + rayTraceDownscale - 1) / rayTraceDownscale;
 				job.height = (rtFbH + rayTraceDownscale - 1) / rayTraceDownscale;
 				rtReadback.ensure(job.width, job.height);

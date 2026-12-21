@@ -300,9 +300,10 @@ static bool rtIntersect(const RTFrame &f, const RTRay &r, float tMax, RTHit &hit
 	if (found && anyHit) return true;
 	for (const RTPrim &p : f.dynamicPrims) {
 		if (p.shadowOnly && !anyHit) continue;
-		float t = p.intersect(r);
+		const RTPrim *inner = nullptr;
+		float t = p.intersect(r, &inner, anyHit);
 		if (t > 0.0f && t < best) {
-			best = t; hit.t = t; hit.prim = &p; hit.inner = nullptr; found = true;
+			best = t; hit.t = t; hit.prim = &p; hit.inner = inner; found = true;
 			if (anyHit) return true;
 		}
 	}

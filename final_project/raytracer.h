@@ -139,6 +139,7 @@ inline const float kRTGroundY = -1.0f;			// the ground quad sits at y = -1
 struct RTFrame {
 	std::shared_ptr<const RTScene> scene;
 	std::vector<RTPrim> dynamicPrims;			// the stags: they move, so they are not in the BVH (there are only a few)
+	std::vector<std::shared_ptr<RTMesh>> dynamicMeshes;		// the posed triangles of the stags that dynamicPrims point to (kept alive with the job)
 
 	// What the camera sees, read back from the G-buffer (one entry per pixel of the ray traced image, row 0 at the
 	// bottom). View-space position, with w = 0 for the sky, 1 for a surface, 2 for water. And the view-space normal.
