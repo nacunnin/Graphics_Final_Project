@@ -114,6 +114,67 @@ static float exposure = 1.0f;					// brightness of the final image
 static const int blurPasses = 10;				// 5 horizontal + 5 vertical Gaussian passes
 static const int blurDownscale = 2;				// the blur runs at 1/2 the resolution: cheaper, and a wider glow
 
+// Ambient occlusion (SSAO, see struct SSAO). The lit shaders multiply their ambient light by it.
+static bool ssaoEnabled = true;
+static const int ssaoKernelSize = 64;			// KERNEL_SIZE in ssao.frag must match
+static const float ssaoRadius = 40.0f;			// world units: occluders up to this far from a surface count (a rock is about 30 high)
+static const float ssaoBias = 1.5f;				// world units: avoids a surface occluding itself
+static glm::mat4 currentView(1.0f);				// the camera's view matrix this frame (the G-buffer is in view space)
+static glm::vec2 screenSize(1024.0f, 768.0f);	// framebuffer size this frame, in pixels
+
+// The blurred SSAO texture is bound to texture unit 5 for the whole frame
+static void setAO(GLuint program) {
+	glUniform1i(glGetUniformLocation(program, "ssaoMap"), 5);
+	glUniform2fv(glGetUniformLocation(program, "screenSize"), 1, &screenSize[0]);
+	glUniform1f(glGetUniformLocation(program, "aoStrength"), ssaoEnabled ? 1.0f : 0.0f);
+}
+
+// Uniform locations of the geometry-pass programs (the lit vertex shader + gbuffer.frag)
+struct GeoIDs {
+	GLint mvp = -1, model = -1, normal = -1, node = -1, view = -1, texture = -1;
+	GLint baseColor = -1, alpha = -1, joints = -1, skinned = -1;
+};
+static GeoIDs lookupGeoIDs(GLuint p) {
+	GeoIDs g;
+	g.mvp = glGetUniformLocation(p, "MVP");
+	g.model = glGetUniformLocation(p, "modelMatrix");
+	g.normal = glGetUniformLocation(p, "normalMatrix");
+	g.node = glGetUniformLocation(p, "nodeMatrix");
+	g.view = glGetUniformLocation(p, "viewMatrix");
+	g.texture = glGetUniformLocation(p, "textureSampler");
+	g.baseColor = glGetUniformLocation(p, "baseColorFactor");
+	g.alpha = glGetUniformLocation(p, "alphaCutoff");
+	g.joints = glGetUniformLocation(p, "jointMatrices");
+	g.skinned = glGetUniformLocation(p, "skinned");
+	return g;
+}
+
+// A quad that covers the whole screen (two triangles), used by the bloom and SSAO passes.
+// The positions are already in clip space, so the vertex shader (bloom_quad.vert) only passes them on.
+static void drawFullscreenQuad() {
+	static GLuint vao = 0, vbo = 0;
+	if (!vao) {
+		float quad[] = {		// x, y, z, u, v
+			-1.0f,  1.0f, 0.0f,  0.0f, 1.0f,
+			-1.0f, -1.0f, 0.0f,  0.0f, 0.0f,
+			 1.0f,  1.0f, 0.0f,  1.0f, 1.0f,
+			 1.0f, -1.0f, 0.0f,  1.0f, 0.0f,
+		};
+		glGenVertexArrays(1, &vao);
+		glGenBuffers(1, &vbo);
+		glBindVertexArray(vao);
+		glBindBuffer(GL_ARRAY_BUFFER, vbo);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+		glEnableVertexAttribArray(0);
+		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
+		glEnableVertexAttribArray(1);
+		glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
+	}
+	glBindVertexArray(vao);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	glBindVertexArray(0);
+}
+
 // The sky texture and fogColor are display colours. The scene is rendered in HDR and tone mapped once at the
 // end (bloom_final.frag), so they are converted to the HDR value that the tone map turns back into the same
 // colour (the shaders do the same, see toHDR). Used for the clear colour.
@@ -608,7 +669,6 @@ struct Bloom {
 	GLuint pingFBO[2] = { 0, 0 };		// two framebuffers for the blur: read one, write the other
 	GLuint pingTex[2] = { 0, 0 };
 	GLuint blurProgram = 0, finalProgram = 0;
-	GLuint quadVAO = 0, quadVBO = 0;
 	int width = 0, height = 0;			// size of the HDR buffers (the window)
 	int blurWidth = 0, blurHeight = 0;	// size of the blur buffers
 
@@ -628,24 +688,6 @@ struct Bloom {
 	void initialize() {
 		blurProgram = LoadShadersFromFile("../final_project/shader/bloom_quad.vert", "../final_project/shader/blur.frag");
 		finalProgram = LoadShadersFromFile("../final_project/shader/bloom_quad.vert", "../final_project/shader/bloom_final.frag");
-
-		// A quad that covers the whole screen (two triangles): position (x, y, z) and uv
-		float quad[] = {
-			-1.0f,  1.0f, 0.0f,  0.0f, 1.0f,
-			-1.0f, -1.0f, 0.0f,  0.0f, 0.0f,
-			 1.0f,  1.0f, 0.0f,  1.0f, 1.0f,
-			 1.0f, -1.0f, 0.0f,  1.0f, 0.0f,
-		};
-		glGenVertexArrays(1, &quadVAO);
-		glGenBuffers(1, &quadVBO);
-		glBindVertexArray(quadVAO);
-		glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
-		glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
-		glEnableVertexAttribArray(0);
-		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
-		glEnableVertexAttribArray(1);
-		glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
-		glBindVertexArray(0);
 	}
 
 	void destroyBuffers() {
@@ -708,11 +750,7 @@ struct Bloom {
 		glClear(GL_DEPTH_BUFFER_BIT);
 	}
 
-	void drawQuad() {
-		glBindVertexArray(quadVAO);
-		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-		glBindVertexArray(0);
-	}
+	void drawQuad() { drawFullscreenQuad(); }
 
 	// Blur the bright image, then draw scene + glow to the window
 	void end() {
@@ -761,8 +799,184 @@ struct Bloom {
 		destroyBuffers();
 		glDeleteProgram(blurProgram);
 		glDeleteProgram(finalProgram);
-		glDeleteVertexArrays(1, &quadVAO);
-		glDeleteBuffers(1, &quadVBO);
+	}
+};
+
+// ---------------------------------------------------------------------------
+// SSAO (LearnOpenGL, Advanced Lighting / SSAO). Every frame, before the lit pass:
+//  1. geometry pass: the scene is drawn into a G-buffer holding the view-space position and normal of
+//     what the camera sees at every pixel (gbuffer.frag)
+//  2. SSAO pass: for each pixel, 64 sample points are placed in a hemisphere above the surface (ssao.frag).
+//     The more of them end up behind visible geometry, the darker the pixel: 1 = open, 0 = enclosed
+//  3. blur pass: removes the noise that the random rotation of the samples leaves (ssao_blur.frag)
+// The lit shaders then multiply their ambient light by the result.
+// ---------------------------------------------------------------------------
+struct SSAO {
+	GLuint gFBO = 0, gPosition = 0, gNormal = 0, gDepth = 0;		// the G-buffer
+	GLuint ssaoFBO = 0, ssaoTex = 0;								// raw occlusion
+	GLuint blurFBO = 0, blurTex = 0;								// blurred occlusion, the result
+	GLuint noiseTex = 0;											// 4x4 random rotation vectors
+	GLuint ssaoProgram = 0, blurProgram = 0;
+	std::vector<glm::vec3> kernel;									// hemisphere samples in tangent space
+	int width = 0, height = 0;
+
+	static GLuint makeTexture(int w, int h, GLint internalFormat, GLenum format) {
+		GLuint tex;
+		glGenTextures(1, &tex);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, w, h, 0, format, GL_FLOAT, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);	// positions must not be interpolated
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		return tex;
+	}
+
+	void initialize() {
+		ssaoProgram = LoadShadersFromFile("../final_project/shader/bloom_quad.vert", "../final_project/shader/ssao.frag");
+		blurProgram = LoadShadersFromFile("../final_project/shader/bloom_quad.vert", "../final_project/shader/ssao_blur.frag");
+
+		std::mt19937 rng(1234u);
+		std::uniform_real_distribution<float> random01(0.0f, 1.0f);
+
+		// Kernel: random points in a hemisphere (z is "up", along the surface normal), most of them close to
+		// the centre: the length grows with the square of the sample index
+		for (int i = 0; i < ssaoKernelSize; ++i) {
+			glm::vec3 sample(random01(rng) * 2.0f - 1.0f, random01(rng) * 2.0f - 1.0f, random01(rng));
+			sample = glm::normalize(sample) * random01(rng);
+			float scale = (float)i / ssaoKernelSize;
+			scale = 0.1f + (1.0f - 0.1f) * scale * scale;			// lerp(0.1, 1.0, scale^2)
+			kernel.push_back(sample * scale);
+		}
+
+		// Noise: 16 random vectors that turn the kernel around the normal (z = 0), tiled over the screen
+		std::vector<glm::vec3> noise;
+		for (int i = 0; i < 16; ++i)
+			noise.push_back(glm::vec3(random01(rng) * 2.0f - 1.0f, random01(rng) * 2.0f - 1.0f, 0.0f));
+		glGenTextures(1, &noiseTex);
+		glBindTexture(GL_TEXTURE_2D, noiseTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 4, 4, 0, GL_RGB, GL_FLOAT, &noise[0]);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+	}
+
+	void destroyBuffers() {
+		if (gFBO) glDeleteFramebuffers(1, &gFBO);
+		if (ssaoFBO) glDeleteFramebuffers(1, &ssaoFBO);
+		if (blurFBO) glDeleteFramebuffers(1, &blurFBO);
+		if (gDepth) glDeleteRenderbuffers(1, &gDepth);
+		GLuint tex[4] = { gPosition, gNormal, ssaoTex, blurTex };
+		glDeleteTextures(4, tex);
+		gFBO = ssaoFBO = blurFBO = gDepth = gPosition = gNormal = ssaoTex = blurTex = 0;
+	}
+
+	// (Re)create the buffers when the window size changes. Called every frame, it does nothing most of the time.
+	void ensure(int w, int h) {
+		if (w == width && h == height) return;
+		destroyBuffers();
+		width = w;
+		height = h;
+
+		// G-buffer: view-space position (32-bit float: positions go up to the far plane, and 16-bit floats are
+		// only accurate to a whole unit out there) and normal, plus a depth buffer
+		glGenFramebuffers(1, &gFBO);
+		glBindFramebuffer(GL_FRAMEBUFFER, gFBO);
+		gPosition = makeTexture(w, h, GL_RGBA32F, GL_RGBA);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gPosition, 0);
+		gNormal = makeTexture(w, h, GL_RGBA16F, GL_RGBA);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, gNormal, 0);
+		GLenum attachments[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+		glDrawBuffers(2, attachments);
+		glGenRenderbuffers(1, &gDepth);
+		glBindRenderbuffer(GL_RENDERBUFFER, gDepth);
+		glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+		glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, gDepth);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+			std::cerr << "SSAO G-buffer is incomplete." << std::endl;
+
+		// One-channel occlusion buffers. Linear filtering, because the lit shaders sample the result.
+		glGenFramebuffers(1, &ssaoFBO);
+		glBindFramebuffer(GL_FRAMEBUFFER, ssaoFBO);
+		ssaoTex = makeTexture(w, h, GL_R16F, GL_RED);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ssaoTex, 0);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+			std::cerr << "SSAO framebuffer is incomplete." << std::endl;
+
+		glGenFramebuffers(1, &blurFBO);
+		glBindFramebuffer(GL_FRAMEBUFFER, blurFBO);
+		blurTex = makeTexture(w, h, GL_R16F, GL_RED);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, blurTex, 0);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+			std::cerr << "SSAO blur framebuffer is incomplete." << std::endl;
+
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	}
+
+	// Step 1: bind and clear the G-buffer. Draw the geometry after this (it is not drawn into the window).
+	void beginGeometry() {
+		glBindFramebuffer(GL_FRAMEBUFFER, gFBO);
+		glViewport(0, 0, width, height);
+		// Where nothing is drawn (the sky) the position is very far away and the normal is zero
+		float farAway[4] = { 0.0f, 0.0f, -100000.0f, 0.0f };
+		float none[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		glClearBufferfv(GL_COLOR, 0, farAway);
+		glClearBufferfv(GL_COLOR, 1, none);
+		glClear(GL_DEPTH_BUFFER_BIT);
+	}
+
+	// Steps 2 and 3: work out the occlusion, then blur it
+	void end(const glm::mat4 &projection) {
+		glDisable(GL_DEPTH_TEST);
+		glDisable(GL_CULL_FACE);
+		glDisable(GL_BLEND);
+		glViewport(0, 0, width, height);
+
+		glBindFramebuffer(GL_FRAMEBUFFER, ssaoFBO);
+		glUseProgram(ssaoProgram);
+		glUniform3fv(glGetUniformLocation(ssaoProgram, "samples"), ssaoKernelSize, &kernel[0][0]);
+		glUniformMatrix4fv(glGetUniformLocation(ssaoProgram, "projection"), 1, GL_FALSE, &projection[0][0]);
+		glUniform2f(glGetUniformLocation(ssaoProgram, "noiseScale"), width / 4.0f, height / 4.0f);
+		glUniform1f(glGetUniformLocation(ssaoProgram, "radius"), ssaoRadius);
+		glUniform1f(glGetUniformLocation(ssaoProgram, "bias"), ssaoBias);
+		glUniform1i(glGetUniformLocation(ssaoProgram, "gPosition"), 0);
+		glUniform1i(glGetUniformLocation(ssaoProgram, "gNormal"), 1);
+		glUniform1i(glGetUniformLocation(ssaoProgram, "texNoise"), 2);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, gPosition);
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, gNormal);
+		glActiveTexture(GL_TEXTURE2);
+		glBindTexture(GL_TEXTURE_2D, noiseTex);
+		drawFullscreenQuad();
+
+		glBindFramebuffer(GL_FRAMEBUFFER, blurFBO);
+		glUseProgram(blurProgram);
+		glUniform1i(glGetUniformLocation(blurProgram, "ssaoInput"), 0);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, ssaoTex);
+		drawFullscreenQuad();
+
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		glEnable(GL_DEPTH_TEST);
+		glEnable(GL_CULL_FACE);
+	}
+
+	// The result goes on texture unit 5 for the lit shaders (see setAO)
+	void bindResult() {
+		glActiveTexture(GL_TEXTURE5);
+		glBindTexture(GL_TEXTURE_2D, blurTex);
+		glActiveTexture(GL_TEXTURE0);
+	}
+
+	void cleanup() {
+		destroyBuffers();
+		glDeleteTextures(1, &noiseTex);
+		glDeleteProgram(ssaoProgram);
+		glDeleteProgram(blurProgram);
 	}
 };
 
@@ -806,6 +1020,10 @@ struct Plane {
 	GLuint lightDirectionID;
 	GLuint lightIntensityID;
 
+	// SSAO geometry pass
+	GLuint gProgramID = 0;
+	GeoIDs g;
+
 	// Ground texture
 	GLuint textureID = 0;
 	GLuint textureSamplerID;
@@ -839,6 +1057,9 @@ struct Plane {
 			std::cerr << "Failed to load ground shaders." << std::endl;
 		}
 
+		gProgramID = LoadShadersFromFile("../final_project/shader/plane.vert", "../final_project/shader/gbuffer_plane.frag");
+		g = lookupGeoIDs(gProgramID);
+
 		mvpMatrixID        = glGetUniformLocation(programID, "MVP");
 		modelMatrixID      = glGetUniformLocation(programID, "modelMatrix");
 		lightSpaceMatrixID = glGetUniformLocation(programID, "lightSpaceMVP");
@@ -865,6 +1086,7 @@ struct Plane {
 		glUseProgram(programID);
 		setFog(programID);
 		setLanterns(programID);
+			setAO(programID);
 		glBindVertexArray(vertexArrayID);
 
 		glEnableVertexAttribArray(0);
@@ -907,12 +1129,44 @@ struct Plane {
 		glBindVertexArray(0);
 	}
 
+	// SSAO geometry pass: the ground's view-space position and normal into the G-buffer
+	void renderGeometry(glm::mat4 vp)
+	{
+		glUseProgram(gProgramID);
+		glBindVertexArray(vertexArrayID);
+
+		glEnableVertexAttribArray(0);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBufferID);
+		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, 0);
+
+		glEnableVertexAttribArray(1);
+		glBindBuffer(GL_ARRAY_BUFFER, colorBufferID);
+		glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, 0);
+
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
+
+		glm::mat4 modelMatrix = glm::mat4(1.0f);
+		modelMatrix = glm::translate(modelMatrix, position);
+		modelMatrix = glm::scale(modelMatrix, scale);
+		glm::mat4 mvp = vp * modelMatrix;
+		glUniformMatrix4fv(g.mvp, 1, GL_FALSE, &mvp[0][0]);
+		glUniformMatrix4fv(g.model, 1, GL_FALSE, &modelMatrix[0][0]);
+		glUniformMatrix4fv(g.view, 1, GL_FALSE, &currentView[0][0]);
+
+		glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, (void*)0);
+
+		glDisableVertexAttribArray(0);
+		glDisableVertexAttribArray(1);
+		glBindVertexArray(0);
+	}
+
 	void cleanup() {
 		glDeleteBuffers(1, &vertexBufferID);
 		glDeleteBuffers(1, &colorBufferID);
 		glDeleteBuffers(1, &indexBufferID);
 		glDeleteVertexArrays(1, &vertexArrayID);
 		glDeleteTextures(1, &textureID);
+		glDeleteProgram(gProgramID);
 		glDeleteProgram(programID);
 	}
 };
@@ -1182,6 +1436,9 @@ struct Model {
 	GLint emissiveSamplerID = -1;
 	GLint emissiveFactorID = -1;
 	GLint emissiveStrengthID = -1;
+	GLuint gProgramID = 0;		// SSAO geometry pass: this asset's vertex shader + gbuffer.frag
+	GeoIDs g;
+	bool geomPass = false;		// true while drawing into the G-buffer
 	float emissiveStrength = 0.0f;		// HDR brightness of this asset's emissive texture (0 = does not glow)
 	glm::vec3 lightLocal = glm::vec3(0.0f);		// where this asset's light is, in the file's units (see setLightNode)
 	bool mainPass = false;		// true while drawing with the lit program
@@ -1456,6 +1713,12 @@ void prepareNodeTransforms()
 			"../final_project/shader/depth.frag"
 		);
 
+		gProgramID = LoadShadersFromFile(
+			"../final_project/shader/model.vert",
+			"../final_project/shader/gbuffer.frag"
+		);
+		g = lookupGeoIDs(gProgramID);
+
 		if (programID == 0 || depthProgramID == 0) {
 			std::cerr << "Failed to load shaders." << std::endl;
 			return;
@@ -1657,6 +1920,14 @@ void prepareNodeTransforms()
 				glUniform3fv(emissiveFactorID, 1, glm::value_ptr(obj.emissiveFactor));
 				glActiveTexture(GL_TEXTURE0);
 			}
+			else if (geomPass) {
+				// The G-buffer only needs the alpha of the material, for the cut-outs
+				glActiveTexture(GL_TEXTURE1);
+				glBindTexture(GL_TEXTURE_2D, obj.texture);
+				glUniform4fv(g.baseColor, 1, glm::value_ptr(obj.baseColor));
+				glUniform1f(g.alpha, obj.alphaCutoff);
+				glActiveTexture(GL_TEXTURE0);
+			}
 
 			// Double-sided materials (leaves, thin cloth) must not be back-face culled
 			GLboolean cullWasOn = glIsEnabled(GL_CULL_FACE);
@@ -1733,17 +2004,28 @@ void prepareNodeTransforms()
 	{
 		if (!loaded) return;
 
+		geomPass = (pass == 3);
+
 		if (pass == 1)
 		{
 			glUseProgram(depthProgramID);
 			mainPass = false;
 			activeNodeMatrixID = depthNodeMatrixID;
 		}
+		else if (pass == 3)
+		{
+			glUseProgram(gProgramID);
+			mainPass = false;
+			activeNodeMatrixID = g.node;
+			glUniformMatrix4fv(g.view, 1, GL_FALSE, &currentView[0][0]);
+			glUniform1i(g.texture, 1);
+		}
 		else
 		{
 			glUseProgram(programID);
 			setFog(programID);
 			setLanterns(programID);
+			setAO(programID);
 			mainPass = true;
 			activeNodeMatrixID = nodeMatrixID;
 
@@ -1774,7 +2056,16 @@ void prepareNodeTransforms()
 		glm::mat4 modelMatrix = glm::scale(placement, glm::vec3(baseScale));
 		glm::mat4 lightMVP = lightVP * modelMatrix;
 
-		if (!mainPass)
+		if (geomPass)
+		{
+			glm::mat4 mvp = vp * modelMatrix;
+			glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(modelMatrix)));
+
+			glUniformMatrix4fv(g.mvp, 1, GL_FALSE, &mvp[0][0]);
+			glUniformMatrix4fv(g.model, 1, GL_FALSE, &modelMatrix[0][0]);
+			glUniformMatrix3fv(g.normal, 1, GL_FALSE, &normalMatrix[0][0]);
+		}
+		else if (!mainPass)
 		{
 			glUniformMatrix4fv(depthMatrixID, 1, GL_FALSE, &lightMVP[0][0]);
 		}
@@ -1812,6 +2103,7 @@ void prepareNodeTransforms()
 		if (whiteTexture) glDeleteTextures(1, &whiteTexture);
 		glDeleteProgram(programID);
 		glDeleteProgram(depthProgramID);
+		glDeleteProgram(gProgramID);
 	}
 };
 
@@ -2141,6 +2433,9 @@ struct MyBot {
 	GLint baseColorFactorID = -1;
 	GLint alphaCutoffID = -1;
 	bool mainPass = false;		// true while drawing with the lit program
+	GLuint gProgramID = 0;		// SSAO geometry pass: bot.vert + gbuffer.frag
+	GeoIDs g;
+	bool geomPass = false;		// true while drawing into the G-buffer
 	std::map<int, GLuint> textureCache;
 	GLuint whiteTexture = 0;
 
@@ -2573,6 +2868,8 @@ struct MyBot {
 		// Create and compile our GLSL programs from the shaders
 		programID = LoadShadersFromFile("../final_project/shader/bot.vert", "../final_project/shader/bot.frag");
 		depthProgramID = LoadShadersFromFile("../final_project/shader/bot_depth.vert", "../final_project/shader/depth.frag");
+		gProgramID = LoadShadersFromFile("../final_project/shader/bot.vert", "../final_project/shader/gbuffer.frag");
+		g = lookupGeoIDs(gProgramID);
 		if (programID == 0 || depthProgramID == 0)
 		{
 			std::cerr << "Failed to load shaders." << std::endl;
@@ -2736,6 +3033,13 @@ struct MyBot {
 				glUniform1f(alphaCutoffID, obj.alphaCutoff);
 				glActiveTexture(GL_TEXTURE0);
 			}
+			else if (geomPass) {
+				glActiveTexture(GL_TEXTURE1);
+				glBindTexture(GL_TEXTURE_2D, obj.texture);
+				glUniform4fv(g.baseColor, 1, glm::value_ptr(obj.baseColor));
+				glUniform1f(g.alpha, obj.alphaCutoff);
+				glActiveTexture(GL_TEXTURE0);
+			}
 
 			GLboolean cullWasOn = glIsEnabled(GL_CULL_FACE);
 			if (obj.doubleSided) glDisable(GL_CULL_FACE);
@@ -2777,7 +3081,7 @@ struct MyBot {
 		}
 	}
 
-	// pass 1 = depth from the light (shadow map), pass 2 = lit scene from the camera
+	// pass 1 = depth from the light (shadow map), pass 2 = lit scene from the camera, pass 3 = SSAO G-buffer
 	void render(glm::mat4 vp, glm::mat4 lightVP, glm::mat4 modelMatrix, int pass, GLuint shadowTexture, glm::vec3 lightDir) {
 		if (!loaded) return;
 
@@ -2785,7 +3089,24 @@ struct MyBot {
 		const SkinObject &skinObject = skinObjects[0];
 		GLsizei jointCount = (GLsizei)std::min<size_t>(skinObject.jointMatrices.size(), kMaxJoints);
 
-		if (pass == 1) {
+		geomPass = (pass == 3);
+
+		if (pass == 3) {
+			glUseProgram(gProgramID);
+
+			glm::mat4 mvp = vp * modelMatrix;
+			glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(modelMatrix)));
+			glUniformMatrix4fv(g.mvp, 1, GL_FALSE, &mvp[0][0]);
+			glUniformMatrix4fv(g.model, 1, GL_FALSE, &modelMatrix[0][0]);
+			glUniformMatrix3fv(g.normal, 1, GL_FALSE, &normalMatrix[0][0]);
+			glUniformMatrix4fv(g.view, 1, GL_FALSE, &currentView[0][0]);
+			glUniformMatrix4fv(g.joints, jointCount, GL_FALSE, glm::value_ptr(skinObject.jointMatrices[0]));
+			glUniform1i(g.texture, 1);
+
+			mainPass = false;
+			activeSkinnedID = g.skinned;
+			activeNodeMatrixID = g.node;
+		} else if (pass == 1) {
 			glUseProgram(depthProgramID);
 
 			glm::mat4 lightMVP = lightVP * modelMatrix;
@@ -2799,6 +3120,7 @@ struct MyBot {
 			glUseProgram(programID);
 			setFog(programID);
 			setLanterns(programID);
+			setAO(programID);
 
 			glm::mat4 mvp = vp * modelMatrix;
 			glm::mat4 lightMVP = lightVP * modelMatrix;
@@ -2847,6 +3169,7 @@ struct MyBot {
 		if (whiteTexture) glDeleteTextures(1, &whiteTexture);
 		glDeleteProgram(programID);
 		glDeleteProgram(depthProgramID);
+		glDeleteProgram(gProgramID);
 	}
 };
 
@@ -2926,6 +3249,9 @@ int main(void)
 
 	Bloom bloom;
 	bloom.initialize();
+
+	SSAO ssao;
+	ssao.initialize();
 
 	// Assets: each glTF is loaded once. The second argument is the scale that brings it to its size in the world.
 	Model assets[ASSET_COUNT];
@@ -3019,6 +3345,7 @@ int main(void)
 		}
 
 		viewMatrix = glm::lookAt(eye_center, lookat, up);
+		currentView = viewMatrix;
 		glm::mat4 vp = projectionMatrix * viewMatrix;
 
 		// Shadow camera: orthographic, looking along the moonlight, centred on the camera
@@ -3047,6 +3374,20 @@ int main(void)
 		int fbWidth, fbHeight;
 		glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
 		shadow.end(fbWidth, fbHeight);
+		screenSize = glm::vec2((float)fbWidth, (float)fbHeight);
+
+		// Ambient occlusion: draw the position and normal of everything the camera sees into the G-buffer,
+		// then work out and blur the occlusion. The lit pass below reads the result (texture unit 5).
+		ssao.ensure(fbWidth, fbHeight);
+		if (ssaoEnabled) {
+			ground.position = glm::vec3(floor(eye_center.x), 0.0f, floor(eye_center.z));
+			ssao.beginGeometry();
+			ground.renderGeometry(vp);
+			stag.render(vp, lightVP, stagMatrix, 3, shadow.depthTextureID, moonDirection);
+			drawProps(assets, visibleProps, vp, lightVP, 3, shadow.depthTextureID, moonDirection);
+			ssao.end(projectionMatrix);
+		}
+		ssao.bindResult();
 
 		// Pass 2: render the scene from the camera, into the HDR framebuffer (cleared to the fog colour)
 		bloom.begin(fbWidth, fbHeight, displayToHDR(fogColor));
@@ -3076,7 +3417,8 @@ int main(void)
 
 			std::stringstream stream;
 			stream << std::fixed << std::setprecision(2) << "Final Project | Frames per second (FPS): " << fps
-				   << " | Bloom: " << (bloomEnabled ? "on" : "off");
+				   << " | Bloom: " << (bloomEnabled ? "on" : "off")
+				   << " | SSAO: " << (ssaoEnabled ? "on" : "off");
 			glfwSetWindowTitle(window, stream.str().c_str());
 		}
 
@@ -3098,6 +3440,7 @@ int main(void)
 	}
 	shadow.cleanup();
 	bloom.cleanup();
+	ssao.cleanup();
 	ground.cleanup();
 	pond.cleanup();
 	skybox.cleanup();
@@ -3197,6 +3540,10 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action, int mod
 
 	if (key == GLFW_KEY_RIGHT_BRACKET && (action == GLFW_REPEAT || action == GLFW_PRESS))
 		fogEnd = std::min(fogEnd + 50.0f, 1800.0f);
+
+	// Ambient occlusion: O toggles
+	if (key == GLFW_KEY_O && action == GLFW_PRESS)
+		ssaoEnabled = !ssaoEnabled;
 
 	// Bloom controls: B toggles (compare the frame rate), , and . change the glow, - and = change the exposure
 	if (key == GLFW_KEY_B && action == GLFW_PRESS)
