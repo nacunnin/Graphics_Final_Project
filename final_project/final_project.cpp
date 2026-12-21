@@ -26,6 +26,13 @@
 
 #include <random>
 #include <cstdint>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
+#include <memory>
+#include <chrono>
+#include "raytracer.h"
 
 #define BUFFER_OFFSET(i) ((char *)NULL + (i))
 
@@ -127,6 +134,31 @@ static void setAO(GLuint program) {
 	glUniform1i(glGetUniformLocation(program, "ssaoMap"), 5);
 	glUniform2fv(glGetUniformLocation(program, "screenSize"), 1, &screenSize[0]);
 	glUniform1f(glGetUniformLocation(program, "aoStrength"), ssaoEnabled ? 1.0f : 0.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Ray traced layer (the ray tracer itself is further down, see "CPU ray tracer").
+// It runs on the CPU in the background and produces two small images of the screen:
+//   rtReflection: the mirror reflection seen in the ponds (rgb = HDR colour x coverage, a = coverage)
+//   rtShadow:     how much of the moon is visible from the ground (r = visibility, g = coverage, b = distance from the camera)
+// pond.frag and plane.frag read them (texture units 6 and 7). The images are a few frames old, so the shaders look
+// them up with the view-projection matrix that was used to trace them (rtViewProj), not the current one: that keeps
+// a water point or a ground point glued to its own reflection / shadow while the camera moves.
+// ---------------------------------------------------------------------------
+static bool rayTraceEnabled = true;				// T toggles
+static int rayTraceDownscale = 4;				// the ray traced images are 1/4 of the window size in each direction. U cycles 2, 4, 8
+static bool rtLayerValid = false;				// a finished ray traced image exists
+static glm::mat4 rtLayerViewProj(1.0f);			// the camera that the image was traced with
+static glm::vec3 rtLayerEye(0.0f);				// ... and where its eye was
+static GLuint rtReflectionTex = 0, rtShadowTex = 0;
+
+static void setRayTraceLayer(GLuint program) {
+	bool on = rayTraceEnabled && rtLayerValid;
+	glUniform1f(glGetUniformLocation(program, "rtStrength"), on ? 1.0f : 0.0f);
+	glUniformMatrix4fv(glGetUniformLocation(program, "rtViewProj"), 1, GL_FALSE, &rtLayerViewProj[0][0]);
+	glUniform3fv(glGetUniformLocation(program, "rtEye"), 1, &rtLayerEye[0]);
+	glUniform1i(glGetUniformLocation(program, "rtReflection"), 6);
+	glUniform1i(glGetUniformLocation(program, "rtShadow"), 7);
 }
 
 // Uniform locations of the geometry-pass programs (the lit vertex shader + gbuffer.frag)
@@ -979,6 +1011,63 @@ struct SSAO {
 	}
 };
 
+// ---------------------------------------------------------------------------
+// The ray tracer needs to know what the camera sees. That is in the G-buffer (view-space position and normal of every
+// pixel, water flagged with w = 2), but at full window size. This shrinks it on the GPU (a nearest-neighbour blit into
+// a small framebuffer, the size of the ray traced image) and reads that small copy back to the CPU.
+// ---------------------------------------------------------------------------
+struct GBufferReadback {
+	GLuint fbo = 0, positionTex = 0, normalTex = 0;
+	int width = 0, height = 0;
+
+	void ensure(int w, int h) {
+		if (w == width && h == height) return;
+		if (fbo) {
+			glDeleteFramebuffers(1, &fbo);
+			GLuint tex[2] = { positionTex, normalTex };
+			glDeleteTextures(2, tex);
+		}
+		width = w;
+		height = h;
+		glGenFramebuffers(1, &fbo);
+		glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+		positionTex = SSAO::makeTexture(w, h, GL_RGBA32F, GL_RGBA);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, positionTex, 0);
+		normalTex = SSAO::makeTexture(w, h, GL_RGBA16F, GL_RGBA);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, normalTex, 0);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+			std::cerr << "G-buffer readback framebuffer is incomplete." << std::endl;
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	}
+
+	// srcFBO is the SSAO G-buffer (srcW x srcH). Row 0 of the output is the bottom row of the screen.
+	void read(GLuint srcFBO, int srcW, int srcH, std::vector<glm::vec4> &position, std::vector<glm::vec4> &normal) {
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, srcFBO);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+		for (int a = 0; a < 2; ++a) {
+			glReadBuffer(GL_COLOR_ATTACHMENT0 + a);
+			glDrawBuffer(GL_COLOR_ATTACHMENT0 + a);
+			glBlitFramebuffer(0, 0, srcW, srcH, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		}
+		position.resize((size_t)width * height);
+		normal.resize((size_t)width * height);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+		glReadBuffer(GL_COLOR_ATTACHMENT0);
+		glReadPixels(0, 0, width, height, GL_RGBA, GL_FLOAT, position.data());
+		glReadBuffer(GL_COLOR_ATTACHMENT1);
+		glReadPixels(0, 0, width, height, GL_RGBA, GL_FLOAT, normal.data());
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	}
+
+	void cleanup() {
+		if (fbo) {
+			glDeleteFramebuffers(1, &fbo);
+			GLuint tex[2] = { positionTex, normalTex };
+			glDeleteTextures(2, tex);
+		}
+	}
+};
+
 // Ground: a flat quad that is lit by the point light and receives shadows (ground.vert / ground.frag)
 struct Plane {
 	glm::vec3 position;		// Position of the plane
@@ -1086,6 +1175,7 @@ struct Plane {
 		setFog(programID);
 		setLanterns(programID);
 			setAO(programID);
+		setRayTraceLayer(programID);
 		glBindVertexArray(vertexArrayID);
 
 		glEnableVertexAttribArray(0);
@@ -1193,6 +1283,7 @@ struct Pond {
 	int indexCount = 0;
 
 	GLuint programID;
+	GLuint gProgramID = 0;		// the G-buffer version (pond.vert + pond_gbuffer.frag)
 	GLuint vpID, centreID, radiusID, phaseID;
 	GLuint lightDirectionID, lightIntensityID, timeID;
 
@@ -1242,6 +1333,8 @@ struct Pond {
 			std::cerr << "Failed to load pond shaders." << std::endl;
 		}
 
+		gProgramID = LoadShadersFromFile("../final_project/shader/pond.vert", "../final_project/shader/gbuffer_pond.frag");
+
 		vpID             = glGetUniformLocation(programID, "VP");
 		centreID         = glGetUniformLocation(programID, "centre");
 		radiusID         = glGetUniformLocation(programID, "radius");
@@ -1259,6 +1352,7 @@ struct Pond {
 
 		glUseProgram(programID);
 		setFog(programID);
+		setRayTraceLayer(programID);
 		glBindVertexArray(vertexArrayID);
 
 		glUniformMatrix4fv(vpID, 1, GL_FALSE, &vp[0][0]);
@@ -1286,12 +1380,33 @@ struct Pond {
 		glBindVertexArray(0);
 	}
 
+	// G-buffer pass (see SSAO): the water goes into the G-buffer too, flagged as water (position w = 2), so the ray
+	// tracer knows which pixels see water and where. The water is drawn solid here, no soft rim.
+	void renderGeometry(const glm::mat4 &vp, const glm::mat4 &view, const std::vector<PondInstance> &ponds) {
+		if (ponds.empty()) return;
+		glUseProgram(gProgramID);
+		glBindVertexArray(vertexArrayID);
+		glUniformMatrix4fv(glGetUniformLocation(gProgramID, "VP"), 1, GL_FALSE, &vp[0][0]);
+		glUniformMatrix4fv(glGetUniformLocation(gProgramID, "viewMatrix"), 1, GL_FALSE, &view[0][0]);
+		glDisable(GL_CULL_FACE);
+		for (const PondInstance &p : ponds) {
+			glm::vec3 centre(p.centre.x, pondY, p.centre.z);
+			glUniform3fv(glGetUniformLocation(gProgramID, "centre"), 1, &centre[0]);
+			glUniform1f(glGetUniformLocation(gProgramID, "radius"), p.radius);
+			glUniform1f(glGetUniformLocation(gProgramID, "phase"), p.phase);
+			glDrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_INT, (void*)0);
+		}
+		glEnable(GL_CULL_FACE);
+		glBindVertexArray(0);
+	}
+
 	void cleanup() {
 		glDeleteBuffers(1, &vertexBufferID);
 		glDeleteBuffers(1, &edgeBufferID);
 		glDeleteBuffers(1, &indexBufferID);
 		glDeleteVertexArrays(1, &vertexArrayID);
 		glDeleteProgram(programID);
+		glDeleteProgram(gProgramID);
 	}
 };
 
@@ -2138,6 +2253,8 @@ static const int kModelCount = (int)(sizeof(kModels) / sizeof(kModels[0]));
 
 // Filled in main() once the models are loaded
 static std::vector<glm::vec3> modelSize(kModelCount, glm::vec3(50.0f));	// width, height, depth in world units, for the spacing
+static std::vector<glm::vec3> modelBoundsMin(kModelCount, glm::vec3(-25.0f, 0.0f, -25.0f));	// the box around each model (world units, before the instance's scale), for the ray tracer
+static std::vector<glm::vec3> modelBoundsMax(kModelCount, glm::vec3(25.0f, 50.0f, 25.0f));
 static std::vector<int> typeSlots[ASSET_COUNT];							// for each type: the indices (into kModels) of the models that loaded
 
 struct PropInstance {
@@ -3393,6 +3510,68 @@ struct StagBehaviour {
 	}
 };
 
+// ===========================================================================
+// The ray tracer itself is in raytracer.h / raytracer.cpp. This part describes the scene to it: stand-in shapes for
+// the trees, rocks, lanterns and stags (the shapes are what keeps it fast: there is no triangle mesh in it).
+// ===========================================================================
+static const glm::vec3 kRTPineColour(0.035f, 0.075f, 0.05f);					// albedo: about the colour of the pine models
+static const glm::vec3 kRTRockColour(0.22f, 0.22f, 0.24f);
+static const glm::vec3 kRTStagColour(0.30f, 0.20f, 0.12f);
+
+// ---------------------------------------------------------------------------
+// Building the scene from the generated cells
+// ---------------------------------------------------------------------------
+static std::shared_ptr<const RTScene> buildRTScene(const std::vector<PropInstance> &props, const Model *models)
+{
+	auto scene = std::make_shared<RTScene>();
+	for (const PropInstance &p : props) {
+		if (p.type != ASSET_PINE && p.type != ASSET_ROCK && p.type != ASSET_LANTERN) continue;
+		float s = sin(p.yaw), c = cos(p.yaw);
+
+		if (p.type == ASSET_LANTERN) {
+			// The glass: a small sphere that glows, so the lantern shows up in the water
+			const Model &lantern = models[p.slot];
+			glm::mat4 m = glm::scale(placementMatrix(p), glm::vec3(lantern.baseScale));
+			glm::vec3 pos = glm::vec3(m * glm::vec4(lantern.lightLocal, 1.0f));
+			RTPrim glass = RTPrim::ellipsoid(pos, glm::vec3(13.0f), 0.0f, glm::vec3(0.0f));
+			glass.refl = EMIT;
+			glass.emission = lanternColour * lanternGlow;
+			scene->prims.push_back(glass);
+			continue;
+		}
+
+		// The model's box in the world: its centre (turned by the yaw) and half sizes
+		glm::vec3 lo = modelBoundsMin[p.slot] * p.scale, hi = modelBoundsMax[p.slot] * p.scale;
+		glm::vec3 centreLocal = 0.5f * (lo + hi);
+		glm::vec3 half = 0.5f * (hi - lo);
+		glm::vec3 centre = p.position + rtRotY(centreLocal, s, c);
+
+		if (p.type == ASSET_PINE) {
+			// A pine: a cone for the branches (they start a little above the ground) and a thin cone for the trunk
+			float H = hi.y - lo.y;
+			float baseY = p.position.y + lo.y;
+			float R = std::max(half.x, half.z) * 0.9f;
+			scene->prims.push_back(RTPrim::cone(glm::vec3(centre.x, baseY + 0.12f * H, centre.z), 0.88f * H, R, kRTPineColour));
+			scene->prims.push_back(RTPrim::cone(glm::vec3(centre.x, baseY, centre.z), 0.6f * H, 0.05f * R, kRTPineColour));
+		} else {
+			// A rock: an ellipsoid that fills its box
+			scene->prims.push_back(RTPrim::ellipsoid(glm::vec3(centre.x, p.position.y + centreLocal.y, centre.z), half, p.yaw, kRTRockColour));
+		}
+	}
+	scene->finish();
+	return scene;
+}
+
+// The stag is a body and a head with a neck, in its own units (it is scaled by kStagScale and turned by its yaw)
+static void addStagPrims(const StagBehaviour &b, std::vector<RTPrim> &out) {
+	glm::vec3 base(b.position.x, 0.0f, b.position.y);
+	float s = sin(b.yaw), c = cos(b.yaw);
+	out.push_back(RTPrim::ellipsoid(base + rtRotY(glm::vec3(0.0f, 62.0f, 0.0f), s, c), glm::vec3(24.0f, 32.0f, 50.0f), b.yaw, kRTStagColour));
+	out.push_back(RTPrim::ellipsoid(base + rtRotY(glm::vec3(0.0f, 105.0f, 45.0f), s, c), glm::vec3(14.0f, 32.0f, 14.0f), b.yaw, kRTStagColour));
+	// the legs: two thin ellipsoids, enough to cast a believable shadow
+	out.push_back(RTPrim::ellipsoid(base + rtRotY(glm::vec3(0.0f, 25.0f, 0.0f), s, c), glm::vec3(20.0f, 26.0f, 42.0f), b.yaw, kRTStagColour));
+}
+
 static void updateCameraPosition()
 {
 	eye_center.x = lookat.x + viewDistance *
@@ -3473,6 +3652,52 @@ int main(void)
 	SSAO ssao;
 	ssao.initialize();
 
+	// Ray tracer: the sky as pixels (the ponds reflect it), the average colour of the ground, the worker threads,
+	// and the two textures that carry the traced images to the shaders (units 6 and 7)
+	{
+		int w, h, channels;
+		unsigned char *img = stbi_load("../final_project/sky.png", &w, &h, &channels, 3);
+		if (img) {
+			rtSky.pixels.assign(img, img + (size_t)w * h * 3);
+			rtSky.width = w; rtSky.height = h;
+			memcpy(rtSky.cubeVertices, skybox.vertex_buffer_data, sizeof(rtSky.cubeVertices));
+			memcpy(rtSky.cubeUVs, skybox.uv_buffer_data, sizeof(rtSky.cubeUVs));
+			stbi_image_free(img);
+		} else {
+			std::cerr << "Ray tracer: could not load the sky, reflections will use the fog colour" << std::endl;
+		}
+		img = stbi_load("../final_project/ground.png", &w, &h, &channels, 3);
+		if (img) {
+			glm::dvec3 sum(0.0);
+			for (size_t i = 0; i < (size_t)w * h; ++i) sum += glm::dvec3(img[3 * i], img[3 * i + 1], img[3 * i + 2]);
+			rtGroundAlbedo = glm::vec3(sum / (255.0 * w * h));
+			stbi_image_free(img);
+		}
+	}
+	RayTracer rayTracer;
+	{
+		unsigned hardware = std::thread::hardware_concurrency();
+		unsigned threads = std::max(1u, hardware > 2 ? hardware - 1 : 1u);		// leave one core for OpenGL and the window
+		rayTracer.start(threads);
+		std::cout << "Ray tracer: " << threads << " worker thread(s)" << std::endl;
+	}
+	glGenTextures(1, &rtReflectionTex);
+	glGenTextures(1, &rtShadowTex);
+	for (GLuint tex : { rtReflectionTex, rtShadowTex }) {
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	}
+	int rtTextureWidth = 0, rtTextureHeight = 0;			// size of the two textures
+	bool rtJobRunning = false;							// a job was started and its image has not been picked up yet
+	glm::mat4 rtJobViewProj(1.0f);						// the camera of that job
+	glm::vec3 rtJobEye(0.0f);
+	GBufferReadback rtReadback;							// the G-buffer, shrunk and read back for the ray tracer
+	unsigned long rtImages = 0;							// finished images, for the title bar
+	std::shared_ptr<const RTScene> rtScene;				// the static part of the scene, rebuilt with the cells
+
 	// Assets: every model in kModels is loaded once. Models of the same type are variants, the generator picks
 	// one at random for each prop. Their real size is measured, so the generator can space them by it.
 	Model models[kModelCount];
@@ -3487,6 +3712,8 @@ int main(void)
 
 		glm::vec3 size = models[i].worldSize();
 		if (size.x > 0.0f && size.z > 0.0f) modelSize[i] = size;
+		modelBoundsMin[i] = models[i].boundsMin * models[i].baseScale;
+		modelBoundsMax[i] = models[i].boundsMax * models[i].baseScale;
 		std::cout << "Model size (world units) " << typeNames[kModels[i].type] << " " << kModels[i].file << ": "
 				  << modelSize[i].x << " x " << modelSize[i].y << " x " << modelSize[i].z << std::endl;
 
@@ -3572,6 +3799,7 @@ int main(void)
 				}
 			}
 			stagStates.swap(kept);
+			rtScene = buildRTScene(worldProps, models);
 			loadedCellX = camCellX;
 			loadedCellZ = camCellZ;
 			cellsLoaded = true;
@@ -3614,6 +3842,40 @@ int main(void)
 			}
 		};
 
+		// Ray tracing. The worker threads trace one image at a time in the background. When it is finished it goes
+		// to the GPU (two small textures). The next one is started after the G-buffer pass below. OpenGL never waits
+		// for the tracing.
+		int rtFbW, rtFbH;
+		glfwGetFramebufferSize(window, &rtFbW, &rtFbH);
+		if (!rayTraceEnabled) {
+			rtLayerValid = false;
+			if (rayTracer.idle()) rtJobRunning = false;
+		} else if (rtJobRunning && rayTracer.idle()) {
+			// A finished image: it goes to the GPU, and the shaders use it from now on
+			int w = rayTracer.frame.width, h = rayTracer.frame.height;
+			if (w != rtTextureWidth || h != rtTextureHeight) {
+				glBindTexture(GL_TEXTURE_2D, rtReflectionTex);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
+				glBindTexture(GL_TEXTURE_2D, rtShadowTex);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
+				rtTextureWidth = w; rtTextureHeight = h;
+			}
+			glBindTexture(GL_TEXTURE_2D, rtReflectionTex);
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_FLOAT, rayTracer.reflection.data());
+			glBindTexture(GL_TEXTURE_2D, rtShadowTex);
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_FLOAT, rayTracer.shadow.data());
+			rtLayerViewProj = rtJobViewProj;
+			rtLayerEye = rtJobEye;
+			rtLayerValid = true;
+			rtJobRunning = false;
+			++rtImages;
+		}
+		glActiveTexture(GL_TEXTURE6);
+		glBindTexture(GL_TEXTURE_2D, rtReflectionTex);
+		glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D, rtShadowTex);
+		glActiveTexture(GL_TEXTURE0);
+
 		// Pass 1: render shadow casters from the light's point of view
 		shadow.begin();
 		drawStags(1);
@@ -3628,13 +3890,47 @@ int main(void)
 		// Ambient occlusion: draw the position and normal of everything the camera sees into the G-buffer,
 		// then work out and blur the occlusion. The lit pass below reads the result (texture unit 5).
 		ssao.ensure(fbWidth, fbHeight);
-		if (ssaoEnabled) {
+		bool startRayTraceJob = rayTraceEnabled && rtScene && rtFbW > 0 && rtFbH > 0 && !rtJobRunning && rayTracer.idle();
+		if (ssaoEnabled || startRayTraceJob) {
+			// The G-buffer is needed by the SSAO and by the ray tracer (which reads it back below)
 			ground.position = glm::vec3(floor(eye_center.x), 0.0f, floor(eye_center.z));
 			ssao.beginGeometry();
 			ground.renderGeometry(vp);
+			pond.renderGeometry(vp, viewMatrix, worldPonds);
 			drawStags(3);
 			drawProps(models, visibleProps, vp, lightVP, 3, shadow.depthTextureID, moonDirection);
-			ssao.end(projectionMatrix);
+
+			if (startRayTraceJob) {
+				// Start the next ray traced image with the camera as it is now
+				RTFrame job;
+				job.scene = rtScene;
+				for (StagBehaviour *b : visibleStags) addStagPrims(*b, job.dynamicPrims);
+				job.width = (rtFbW + rayTraceDownscale - 1) / rayTraceDownscale;
+				job.height = (rtFbH + rayTraceDownscale - 1) / rayTraceDownscale;
+				rtReadback.ensure(job.width, job.height);
+				rtReadback.read(ssao.gFBO, fbWidth, fbHeight, job.gPosition, job.gNormal);
+				job.invView = glm::inverse(viewMatrix);
+				job.eye = eye_center;
+				job.lightDir = moonDirection;
+				job.lightIntensity = lightIntensity;
+				job.lanterns = lanternLights;
+				job.lanternColour = lanternColour * lanternIntensity;
+				job.lanternSoftness = lanternSoftness;
+				job.lanternRange = lanternRange;
+				job.fogColor = fogColor;
+				job.fogStart = fogEnabled ? fogEnd * fogStartRatio : 0.0f;
+				job.fogEnd = fogEnabled ? fogEnd : 1.0e9f;
+				job.mistAmount = fogEnabled ? mistAmount : 0.0f;
+				job.mistFalloff = mistFalloff;
+				job.maxDistance = fogEnabled ? fogEnd + kFogCullMargin : 4000.0f;
+				rtJobViewProj = vp;
+				rtJobEye = eye_center;
+				rtJobRunning = true;
+				rayTracer.startJob(std::move(job));
+			}
+
+			if (ssaoEnabled) ssao.end(projectionMatrix);
+			else glBindFramebuffer(GL_FRAMEBUFFER, 0);
 		}
 		ssao.bindResult();
 
@@ -3661,6 +3957,7 @@ int main(void)
 		fTime += deltaTime;
 		if (fTime > 2.0f) {
 			float fps = frames / fTime;
+			float rtFps = rtImages / fTime;
 			frames = 0;
 			fTime = 0;
 
@@ -3668,6 +3965,12 @@ int main(void)
 			stream << std::fixed << std::setprecision(2) << "Final Project | Frames per second (FPS): " << fps
 				   << " | Bloom: " << (bloomEnabled ? "on" : "off")
 				   << " | SSAO: " << (ssaoEnabled ? "on" : "off");
+			if (rayTraceEnabled)
+				stream << " | Ray tracing: " << std::setprecision(1) << rtFps << " images/s, "
+					   << rayTracer.frame.width << "x" << rayTracer.frame.height;
+			else
+				stream << " | Ray tracing: off";
+			rtImages = 0;
 			glfwSetWindowTitle(window, stream.str().c_str());
 		}
 
@@ -3693,6 +3996,9 @@ int main(void)
 	ground.cleanup();
 	pond.cleanup();
 	skybox.cleanup();
+	rtReadback.cleanup();
+	glDeleteTextures(1, &rtReflectionTex);
+	glDeleteTextures(1, &rtShadowTex);
 
 	// Close OpenGL window and terminate GLFW
 	glfwTerminate();
@@ -3790,6 +4096,13 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action, int mod
 	// Ambient occlusion: O toggles
 	if (key == GLFW_KEY_O && action == GLFW_PRESS)
 		ssaoEnabled = !ssaoEnabled;
+
+	// Ray tracing: T toggles (compare the frame rate), U changes the resolution of the ray traced image (1/2, 1/4, 1/8)
+	if (key == GLFW_KEY_T && action == GLFW_PRESS)
+		rayTraceEnabled = !rayTraceEnabled;
+
+	if (key == GLFW_KEY_U && action == GLFW_PRESS)
+		rayTraceDownscale = (rayTraceDownscale == 2) ? 4 : (rayTraceDownscale == 4) ? 8 : 2;
 
 	// Bloom controls: B toggles (compare the frame rate), , and . change the glow, - and = change the exposure
 	if (key == GLFW_KEY_B && action == GLFW_PRESS)
