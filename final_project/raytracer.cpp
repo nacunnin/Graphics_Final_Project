@@ -39,6 +39,37 @@ RTPrim RTPrim::cone(const glm::vec3 &baseCentre, float height, float baseRadius,
 	return p;
 }
 
+float RTTexture::alpha(const glm::vec2 &uv) const {
+	if (channels < 4 || width <= 0) return 1.0f;
+	float x = uv.x - std::floor(uv.x), y = uv.y - std::floor(uv.y);		// the texture repeats
+	int ix = std::min((int)(x * width), width - 1), iy = std::min((int)(y * height), height - 1);
+	return pixels[((size_t)iy * width + ix) * 4 + 3] * (1.0f / 255.0f);
+}
+
+void RTMesh::finish() {
+	bvh.build(prims);
+	glm::vec3 lo(1e30f), hi(-1e30f);
+	for (const RTPrim &p : prims) { lo = glm::min(lo, p.boundsMin); hi = glm::max(hi, p.boundsMax); }
+	boundsMin = lo; boundsMax = hi;
+}
+
+RTPrim RTPrim::instance(const RTMesh *mesh, const glm::mat4 &modelToWorld, const glm::vec3 &albedo, float reflectivity) {
+	RTPrim p;
+	p.shape = RT_INSTANCE;
+	p.mesh = mesh;
+	p.worldToModel = glm::inverse(modelToWorld);
+	p.albedo = albedo;
+	p.reflectivity = reflectivity;
+	glm::vec3 lo(1e30f), hi(-1e30f);
+	for (int i = 0; i < 8; ++i) {									// the box of the mesh, carried to the world
+		glm::vec3 corner((i & 1) ? mesh->boundsMax.x : mesh->boundsMin.x, (i & 2) ? mesh->boundsMax.y : mesh->boundsMin.y, (i & 4) ? mesh->boundsMax.z : mesh->boundsMin.z);
+		glm::vec3 w = glm::vec3(modelToWorld * glm::vec4(corner, 1.0f));
+		lo = glm::min(lo, w); hi = glm::max(hi, w);
+	}
+	p.boundsMin = lo; p.boundsMax = hi;
+	return p;
+}
+
 RTPrim RTPrim::triangle(const glm::vec3 &a, const glm::vec3 &b, const glm::vec3 &c, const glm::vec3 &albedo) {
 	RTPrim p;
 	p.shape = RT_TRIANGLE;
@@ -51,8 +82,18 @@ RTPrim RTPrim::triangle(const glm::vec3 &a, const glm::vec3 &b, const glm::vec3 
 }
 
 // Distance along the ray to the first hit, or 0 if it misses (like smallpt's Sphere::intersect)
-float RTPrim::intersect(const RTRay &r) const {
+float RTPrim::intersect(const RTRay &r, const RTPrim **inner, bool anyHit) const {
 	const float eps = 1e-3f;
+	if (shape == RT_INSTANCE) {
+		// Move the ray into the mesh's space. The direction is not made unit length, so t means the same thing there
+		// and in the world.
+		RTRay local{ glm::vec3(worldToModel * glm::vec4(r.o, 1.0f)), glm::vec3(worldToModel * glm::vec4(r.d, 0.0f)) };
+		RTHit h;
+		float best = 1.0e9f;
+		if (!mesh->bvh.intersect(mesh->prims, local, best, h, anyHit)) return 0.0f;
+		if (inner) *inner = h.prim;
+		return best;
+	}
 	if (shape == RT_TRIANGLE) {
 		// Moller-Trumbore: solve O + t d = v0 + u e1 + v e2 for (t, u, v). The point is inside the triangle when
 		// u >= 0, v >= 0 and u + v <= 1 (the barycentric coordinates are 1 - u - v, u and v: the lecture's a, b, c).
@@ -67,7 +108,13 @@ float RTPrim::intersect(const RTRay &r) const {
 		float v = glm::dot(r.d, qvec) * inv;
 		if (v < 0.0f || u + v > 1.0f) return 0.0f;
 		float t = glm::dot(e2, qvec) * inv;
-		return (t > eps) ? t : 0.0f;
+		if (t <= eps) return 0.0f;
+		if (alphaTexture) {
+			// A needle or a leaf: the triangle is only there where the texture is opaque
+			glm::vec2 uv = (1.0f - u - v) * uv0 + u * uv1 + v * uv2;
+			if (alphaTexture->alpha(uv) < alphaCutoff) return 0.0f;
+		}
+		return t;
 	}
 	if (shape == RT_ELLIPSOID) {
 		// Move the ray into the ellipsoid's own space, where it is a unit sphere: smallpt's quadratic
@@ -104,8 +151,17 @@ float RTPrim::intersect(const RTRay &r) const {
 	return 0.0f;
 }
 
-glm::vec3 RTPrim::normalAt(const glm::vec3 &p) const {
-	if (shape == RT_TRIANGLE) return glm::normalize(glm::cross(e1, e2));
+glm::vec3 RTPrim::normalAt(const glm::vec3 &p, const RTPrim *inner) const {
+	if (shape == RT_INSTANCE) {
+		// The normal of the triangle (in the mesh's space) goes back to the world with the inverse transpose
+		glm::vec3 n = inner ? inner->normalAt(p) : glm::vec3(0.0f, 1.0f, 0.0f);
+		return glm::normalize(glm::transpose(glm::mat3(worldToModel)) * n);
+	}
+	if (shape == RT_TRIANGLE) {
+		glm::vec3 n = glm::cross(e1, e2);
+		float len = glm::length(n);
+		return (len > 1e-12f) ? n / len : glm::vec3(0.0f, 1.0f, 0.0f);			// a degenerate triangle must not make a NaN
+	}
 	if (shape == RT_ELLIPSOID) {
 		glm::vec3 inv = 1.0f / radii;
 		glm::vec3 q = rtRotY(p - centre, -sinYaw, cosYaw) * inv * inv;		// gradient of the ellipsoid's equation
@@ -176,9 +232,10 @@ bool BVH::intersect(const std::vector<RTPrim> &prims, const RTRay &r, float &bes
 			for (int i = n.first; i < n.first + n.count; ++i) {
 				const RTPrim &p = prims[order[i]];
 				if (p.shadowOnly && !anyHit) continue;
-				float t = p.intersect(r);
+				const RTPrim *inner = nullptr;
+				float t = p.intersect(r, &inner, anyHit);
 				if (t > 0.0f && t < best) {
-					best = t; hit.t = t; hit.prim = &p; found = true;
+					best = t; hit.t = t; hit.prim = &p; hit.inner = inner; found = true;
 					if (anyHit) return true;
 				}
 			}
@@ -245,7 +302,7 @@ static bool rtIntersect(const RTFrame &f, const RTRay &r, float tMax, RTHit &hit
 		if (p.shadowOnly && !anyHit) continue;
 		float t = p.intersect(r);
 		if (t > 0.0f && t < best) {
-			best = t; hit.t = t; hit.prim = &p; found = true;
+			best = t; hit.t = t; hit.prim = &p; hit.inner = nullptr; found = true;
 			if (anyHit) return true;
 		}
 	}
@@ -313,7 +370,7 @@ static glm::vec3 rtRadiance(const RTFrame &f, const RTRay &r, uint32_t &rng, int
 		albedo = hit.prim->albedo;
 		emission = hit.prim->emission;
 		rho = hit.prim->reflectivity;
-		N = hit.prim->normalAt(r.o + t * r.d);
+		N = hit.prim->normalAt(r.o + t * r.d, hit.inner);
 		if (glm::dot(N, r.d) > 0.0f) N = -N;
 	} else {
 		t = tGround;
@@ -365,6 +422,8 @@ static void rtTraceRow(const RTFrame &f, int y, float *reflection, float *shadow
 			glm::vec3 N(0.0f, 1.0f, 0.0f);
 			glm::vec3 R = v - 2.0f * glm::dot(v, N) * N;
 			glm::vec3 c = rtRadiance(f, { p + N * 0.05f, R }, rng, 1, 1.0f);
+			if (!(std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(c.z))) continue;		// never let a NaN into the texture: it would spread through the bloom
+			c = glm::min(c, glm::vec3(50.0f));
 			refl[0] = c.x; refl[1] = c.y; refl[2] = c.z; refl[3] = 1.0f;
 			continue;
 		}

@@ -1780,13 +1780,17 @@ void prepareNodeTransforms()
 		}
 	}
 
-	// The model's triangles for the ray tracer: 3 vertices per triangle, in the file's units with the node transforms
-	// applied (so they only need the instance's placement and the baseScale). Only for static, non-skinned models.
-	std::vector<glm::vec3> triangleVertices;
+	// The model's triangles for the ray tracer, in the file's units with the node transforms applied, in an RTMesh
+	// with a BVH of its own (see raytracer.h). The instances in the world only add their placement and baseScale.
+	// Pine needles and leaves are cut out of their triangles by the texture's alpha, so that is kept too.
+	// Only for static (not skinned) models.
+	std::shared_ptr<RTMesh> rtMesh;
 
-	void extractTriangles()
+	void buildRTMesh()
 	{
-		triangleVertices.clear();
+		auto mesh = std::make_shared<RTMesh>();
+		std::map<int, const RTTexture *> imageToTexture;			// one RTTexture per glTF image, shared by the primitives that use it
+
 		for (size_t n = 0; n < model.nodes.size(); ++n) {
 			const tinygltf::Node &node = model.nodes[n];
 			if (node.mesh < 0) continue;
@@ -1800,9 +1804,47 @@ void prepareNodeTransforms()
 				const unsigned char *pdata = model.buffers[pv.buffer].data.data() + pv.byteOffset + pa.byteOffset;
 				size_t pstride = pa.ByteStride(pv);
 
+				// Texture coordinates, and the texture whose alpha cuts the shape out (alphaMode MASK)
+				const unsigned char *tdata = nullptr;
+				size_t tstride = 0;
+				auto tit = prim.attributes.find("TEXCOORD_0");
+				if (tit != prim.attributes.end()) {
+					const tinygltf::Accessor &ta = model.accessors[tit->second];
+					if (ta.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT && ta.type == TINYGLTF_TYPE_VEC2) {
+						const tinygltf::BufferView &tv = model.bufferViews[ta.bufferView];
+						tdata = model.buffers[tv.buffer].data.data() + tv.byteOffset + ta.byteOffset;
+						tstride = ta.ByteStride(tv);
+					}
+				}
+				const RTTexture *alphaTexture = nullptr;
+				float alphaCutoff = 0.5f;
+				if (tdata && prim.material >= 0) {
+					const tinygltf::Material &mat = model.materials[prim.material];
+					int texIndex = mat.pbrMetallicRoughness.baseColorTexture.index;
+					if (mat.alphaMode == "MASK" && texIndex >= 0 && model.textures[texIndex].source >= 0) {
+						int image = model.textures[texIndex].source;
+						auto found = imageToTexture.find(image);
+						if (found == imageToTexture.end()) {
+							const tinygltf::Image &img = model.images[image];
+							auto tex = std::make_unique<RTTexture>();
+							tex->width = img.width; tex->height = img.height; tex->channels = img.component;
+							tex->pixels = img.image;
+							found = imageToTexture.emplace(image, tex.get()).first;
+							mesh->textures.push_back(std::move(tex));
+						}
+						alphaTexture = found->second;
+						alphaCutoff = (float)mat.alphaCutoff;
+					}
+				}
+
 				auto vertex = [&](size_t i) {
 					const float *f = reinterpret_cast<const float *>(pdata + i * pstride);
 					return glm::vec3(nodeGlobalTransforms[n] * glm::vec4(f[0], f[1], f[2], 1.0f));
+				};
+				auto texcoord = [&](size_t i) {
+					if (!tdata) return glm::vec2(0.0f);
+					const float *f = reinterpret_cast<const float *>(tdata + i * tstride);
+					return glm::vec2(f[0], f[1]);
 				};
 
 				size_t count = pa.count;
@@ -1824,13 +1866,20 @@ void prepareNodeTransforms()
 					for (size_t i = 0; i < count; ++i) index[i] = i;
 				}
 				for (size_t i = 0; i + 2 < index.size(); i += 3) {
-					if (index[i] >= count || index[i + 1] >= count || index[i + 2] >= count) continue;
-					triangleVertices.push_back(vertex(index[i]));
-					triangleVertices.push_back(vertex(index[i + 1]));
-					triangleVertices.push_back(vertex(index[i + 2]));
+					size_t a = index[i], b = index[i + 1], c = index[i + 2];
+					if (a >= count || b >= count || c >= count) continue;
+					glm::vec3 va = vertex(a), vb = vertex(b), vc = vertex(c);
+					if (glm::length(glm::cross(vb - va, vc - va)) < 1e-9f) continue;		// no area: nothing to hit
+					RTPrim t = RTPrim::triangle(va, vb, vc, glm::vec3(0.5f));
+					t.uv0 = texcoord(a); t.uv1 = texcoord(b); t.uv2 = texcoord(c);
+					t.alphaTexture = alphaTexture;
+					t.alphaCutoff = alphaCutoff;
+					mesh->prims.push_back(t);
 				}
 			}
 		}
+		mesh->finish();
+		rtMesh = mesh;
 	}
 
 	// Put the asset's light at the centre of the node with this name (the lantern's glass), in the file's
@@ -3574,75 +3623,59 @@ struct StagBehaviour {
 // ===========================================================================
 static const glm::vec3 kRTPineColour(0.035f, 0.075f, 0.05f);					// albedo: about the colour of the pine models
 static const glm::vec3 kRTRockColour(0.22f, 0.22f, 0.24f);
+static const glm::vec3 kRTLanternColour(0.10f, 0.08f, 0.06f);
 static const glm::vec3 kRTStagColour(0.30f, 0.20f, 0.12f);
 
 // ---------------------------------------------------------------------------
 // Building the scene from the generated cells
 // ---------------------------------------------------------------------------
-static const glm::vec3 kRTLanternColour(0.10f, 0.08f, 0.06f);
-
-// The model's triangles, placed in the world by the matrix (placement x baseScale), as ray tracer shapes
-static void addTriangles(RTScene &scene, const Model &model, const glm::mat4 &placement, const glm::vec3 &albedo, float reflectivity)
-{
-	const std::vector<glm::vec3> &v = model.triangleVertices;
-	for (size_t i = 0; i + 2 < v.size(); i += 3) {
-		RTPrim t = RTPrim::triangle(glm::vec3(placement * glm::vec4(v[i], 1.0f)),
-									glm::vec3(placement * glm::vec4(v[i + 1], 1.0f)),
-									glm::vec3(placement * glm::vec4(v[i + 2], 1.0f)), albedo);
-		t.reflectivity = reflectivity;
-		scene.prims.push_back(t);
-	}
-}
-
 static std::shared_ptr<const RTScene> buildRTScene(const std::vector<PropInstance> &props, const Model *models)
 {
 	auto t0 = std::chrono::steady_clock::now();
 	auto scene = std::make_shared<RTScene>();
 	for (const PropInstance &p : props) {
 		if (p.type != ASSET_PINE && p.type != ASSET_ROCK && p.type != ASSET_LANTERN) continue;
-		float s = sin(p.yaw), c = cos(p.yaw);
+		const Model &model = models[p.slot];
+		glm::mat4 m = glm::scale(placementMatrix(p), glm::vec3(model.baseScale));		// the model's own space to the world
 
 		if (p.type == ASSET_LANTERN) {
 			// The glass: a small sphere that glows, so the lantern shows up in the water
-			const Model &lantern = models[p.slot];
-			glm::mat4 m = glm::scale(placementMatrix(p), glm::vec3(lantern.baseScale));
-			glm::vec3 pos = glm::vec3(m * glm::vec4(lantern.lightLocal, 1.0f));
+			glm::vec3 pos = glm::vec3(m * glm::vec4(model.lightLocal, 1.0f));
 			RTPrim glass = RTPrim::ellipsoid(pos, glm::vec3(13.0f), 0.0f, glm::vec3(0.0f));
 			glass.refl = EMIT;
 			glass.emission = lanternColour * lanternGlow;
 			scene->prims.push_back(glass);
-			addTriangles(*scene, lantern, m, kRTLanternColour, 0.0f);			// the pole and the arm
+			if (model.rtMesh) scene->prims.push_back(RTPrim::instance(model.rtMesh.get(), m, kRTLanternColour, 0.0f));		// the pole and the arm
 			continue;
 		}
 
-		// The model's box in the world: its centre (turned by the yaw) and half sizes
+		if (model.rtMesh && !model.rtMesh->prims.empty()) {
+			// The real triangles: an instance of the model's mesh. Wet rocks are a weak mirror, so reflected rays can recurse.
+			bool pine = (p.type == ASSET_PINE);
+			scene->prims.push_back(RTPrim::instance(model.rtMesh.get(), m, pine ? kRTPineColour : kRTRockColour, pine ? 0.0f : 0.25f));
+			continue;
+		}
+
+		// No triangles (the mesh could not be read): the old stand-in shapes, from the model's box
+		float s = sin(p.yaw), c = cos(p.yaw);
 		glm::vec3 lo = modelBoundsMin[p.slot] * p.scale, hi = modelBoundsMax[p.slot] * p.scale;
 		glm::vec3 centreLocal = 0.5f * (lo + hi);
 		glm::vec3 half = 0.5f * (hi - lo);
 		glm::vec3 centre = p.position + rtRotY(centreLocal, s, c);
-
 		if (p.type == ASSET_PINE) {
-			// A pine: a cone for the branches (they start a little above the ground) and a thin cone for the trunk
 			float H = hi.y - lo.y;
 			float baseY = p.position.y + lo.y;
-			float R = std::max(half.x, half.z) * 0.8f;			// a bit narrower than the real canopy, so its shadow stays inside the real one
+			float R = std::max(half.x, half.z) * 0.8f;
 			scene->prims.push_back(RTPrim::cone(glm::vec3(centre.x, baseY + 0.12f * H, centre.z), 0.88f * H, R, kRTPineColour));
 			scene->prims.push_back(RTPrim::cone(glm::vec3(centre.x, baseY, centre.z), 0.6f * H, 0.05f * R, kRTPineColour));
 		} else {
-			// A rock: an ellipsoid that fills its box
-			const Model &rockModel = models[p.slot];
-			if (!rockModel.triangleVertices.empty()) {
-				glm::mat4 rm = glm::scale(placementMatrix(p), glm::vec3(rockModel.baseScale));
-				addTriangles(*scene, rockModel, rm, kRTRockColour, 0.25f);			// wet rocks: a weak mirror, so reflected rays can recurse
-			} else {
-				RTPrim rock = RTPrim::ellipsoid(glm::vec3(centre.x, p.position.y + centreLocal.y, centre.z), half, p.yaw, kRTRockColour);
-				rock.reflectivity = 0.25f;
-				scene->prims.push_back(rock);
-			}
+			RTPrim rock = RTPrim::ellipsoid(glm::vec3(centre.x, p.position.y + centreLocal.y, centre.z), half, p.yaw, kRTRockColour);
+			rock.reflectivity = 0.25f;
+			scene->prims.push_back(rock);
 		}
 	}
 	scene->finish();
-	std::cout << "Ray tracer scene: " << scene->prims.size() << " shapes, built in "
+	std::cout << "Ray tracer scene: " << scene->prims.size() << " instances and shapes, built in "
 			  << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() << " ms" << std::endl;
 	return scene;
 }
@@ -3802,10 +3835,10 @@ int main(void)
 		std::cout << "Model size (world units) " << typeNames[kModels[i].type] << " " << kModels[i].file << ": "
 				  << modelSize[i].x << " x " << modelSize[i].y << " x " << modelSize[i].z << std::endl;
 
-		// The rocks and the lantern go to the ray tracer as real triangles (the trees and stags are stand-in shapes)
-		if (kModels[i].type == ASSET_ROCK || kModels[i].type == ASSET_LANTERN) {
-			models[i].extractTriangles();
-			std::cout << "Ray tracer triangles " << kModels[i].file << ": " << models[i].triangleVertices.size() / 3 << std::endl;
+		// The pines, rocks and the lantern go to the ray tracer as real triangles (the stags are stand-in shapes)
+		if (kModels[i].type == ASSET_PINE || kModels[i].type == ASSET_ROCK || kModels[i].type == ASSET_LANTERN) {
+			models[i].buildRTMesh();
+			std::cout << "Ray tracer triangles " << kModels[i].file << ": " << models[i].rtMesh->prims.size() << std::endl;
 		}
 
 		// The lantern glows (its glTF emissive texture, brightness lanternGlow) and carries the light

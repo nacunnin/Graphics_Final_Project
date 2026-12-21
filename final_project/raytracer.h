@@ -30,12 +30,21 @@
 struct RTRay { glm::vec3 o, d; };
 
 enum Refl_t { DIFF, EMIT };
-enum RTShape { RT_ELLIPSOID, RT_CONE, RT_TRIANGLE };
+enum RTShape { RT_ELLIPSOID, RT_CONE, RT_TRIANGLE, RT_INSTANCE };
+
+struct RTMesh;
 
 // Rotate a vector about the Y axis (s = sin of the angle, c = cos)
 inline glm::vec3 rtRotY(const glm::vec3 &v, float s, float c) {
 	return glm::vec3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
 }
+
+// An image whose alpha channel cuts the shape of leaves and needles out of their triangles (glTF alphaMode MASK)
+struct RTTexture {
+	std::vector<unsigned char> pixels;
+	int width = 0, height = 0, channels = 4;
+	float alpha(const glm::vec2 &uv) const;
+};
 
 struct RTPrim {
 	RTShape shape = RT_ELLIPSOID;
@@ -50,20 +59,28 @@ struct RTPrim {
 	float sinYaw = 0.0f, cosYaw = 1.0f;		// ellipsoid: rotation about Y
 	float height = 1.0f, k = 0.5f;			// cone: height of the apex above the base, and base radius / height
 	glm::vec3 v0 = glm::vec3(0.0f), e1 = glm::vec3(0.0f), e2 = glm::vec3(0.0f);		// triangle: a corner and the two edges from it
+	glm::vec2 uv0 = glm::vec2(0.0f), uv1 = glm::vec2(0.0f), uv2 = glm::vec2(0.0f);		// triangle: texture coordinates of the three corners
+	const RTTexture *alphaTexture = nullptr;				// triangle: if set, a hit where its alpha < alphaCutoff is not a hit
+	float alphaCutoff = 0.5f;
+	const RTMesh *mesh = nullptr;							// instance: the shared triangles (in the model's own space)
+	glm::mat4 worldToModel = glm::mat4(1.0f);				// instance: takes a world space point to the mesh's space
 
 	glm::vec3 boundsMin = glm::vec3(0.0f), boundsMax = glm::vec3(0.0f);
 
 	static RTPrim ellipsoid(const glm::vec3 &centre, const glm::vec3 &radii, float yaw, const glm::vec3 &albedo);
 	static RTPrim triangle(const glm::vec3 &a, const glm::vec3 &b, const glm::vec3 &c, const glm::vec3 &albedo);
+	static RTPrim instance(const RTMesh *mesh, const glm::mat4 &modelToWorld, const glm::vec3 &albedo, float reflectivity);
 	static RTPrim cone(const glm::vec3 &baseCentre, float height, float baseRadius, const glm::vec3 &albedo);
 
-	float intersect(const RTRay &r) const;				// distance along the ray to the first hit, or 0 for a miss
-	glm::vec3 normalAt(const glm::vec3 &p) const;
+	// Distance along the ray to the first hit, or 0 for a miss. For an instance, 'inner' gets the triangle that was hit.
+	float intersect(const RTRay &r, const RTPrim **inner = nullptr, bool anyHit = false) const;
+	glm::vec3 normalAt(const glm::vec3 &p, const RTPrim *inner = nullptr) const;
 };
 
 struct RTHit {
 	float t = 0.0f;
 	const RTPrim *prim = nullptr;
+	const RTPrim *inner = nullptr;				// when prim is an instance: the triangle of its mesh that was hit
 };
 
 // The shapes are grouped in a tree of boxes, so a ray only tests the shapes in the boxes it passes through
@@ -82,6 +99,17 @@ struct BVH {
 
 private:
 	int buildNode(const std::vector<RTPrim> &prims, int begin, int end);
+};
+
+// The triangles of one model, in the model's own space, with a BVH of their own. Every tree (or rock, or lantern) of
+// that model in the world is an RT_INSTANCE: a matrix and a pointer to this, so the triangles are stored once
+// and not once per tree. A ray is moved into the model's space (by the inverse matrix) and traced against this BVH.
+struct RTMesh {
+	std::vector<RTPrim> prims;
+	BVH bvh;
+	std::vector<std::unique_ptr<RTTexture>> textures;		// the prims point at these
+	glm::vec3 boundsMin = glm::vec3(0.0f), boundsMax = glm::vec3(0.0f);
+	void finish();
 };
 
 // The static part of the scene: trees, rocks, lantern glass. Built when the cells are generated and shared with the
