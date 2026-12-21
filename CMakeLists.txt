@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.5)
-project(lab2)
+project(final_project)
 
 find_package(OpenGL REQUIRED)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
@@ -20,8 +20,8 @@ include_directories(
 add_executable(final_project
 		final_project/final_project.cpp
 		final_project/render/shader.cpp
-		final_project/raytracing.cpp
-		final_project/raytracing.h
+		final_project/raytracer.cpp
+		final_project/raytracer.h
 )
 
 target_link_libraries(final_project

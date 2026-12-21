@@ -95,15 +95,38 @@ float shadowVisibility(vec4 lightSpacePos, float ndl) {
 	return vis / 9.0;
 }
 
-vec3 shade(vec3 albedo, vec3 N, vec3 worldPos, vec4 lightSpacePos) {
+vec3 shade(vec3 albedo, vec3 N, vec3 worldPos, vec4 lightSpacePos, float rtVisibility) {
 	vec3 L = lightDirection;                              // parallel moonlight
 	float ndl = max(dot(N, L), 0.0);
 
 	vec3 radiance = lightIntensity;                       // the moon is so far away that its light does not fall off
 	vec3 ambient  = AMBIENT * ambientOcclusion();               // dim cool fill so shadows are not black
-	vec3 moon     = radiance * ndl * shadowVisibility(lightSpacePos, ndl);
+	// Soft shadow from the ray tracer where it has one, else the shadow map
+	float visibility = (rtVisibility >= 0.0) ? rtVisibility : shadowVisibility(lightSpacePos, ndl);
+	vec3 moon     = radiance * ndl * visibility;
 	vec3 lanterns = lanternLight(N, worldPos);            // warm point lights, added to the moonlight
 	return albedo * (ambient + moon + lanterns);          // linear HDR, see writeColour()
+}
+
+// ---- Ray traced soft shadows (the CPU ray tracer in raytracer.cpp) ----
+uniform float rtStrength;          // 1 when a ray traced image exists, 0 = use the shadow map only
+uniform mat4  rtViewProj;          // the camera that image was traced with
+uniform vec3  rtEye;               // where that camera was
+uniform sampler2D rtShadow;        // r = how much of the moon is visible, g = coverage, b = distance from the camera
+
+// How much of the moon this ground point sees (0 = full shadow, 1 = lit), or -1 if the image does not cover it.
+// The image is a few frames old, so the point is projected with the camera that was used to trace it. The stored
+// distance tells whether that pixel was the same ground point (and not something that was in front of it).
+float rayTracedShadow(vec3 worldPos) {
+	vec4 c = rtViewProj * vec4(worldPos, 1.0);
+	if (rtStrength < 0.5 || c.w <= 0.0) return -1.0;
+	vec2 uv = c.xy / c.w * 0.5 + 0.5;
+	if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return -1.0;
+	vec3 s = texture(rtShadow, uv).rgb;
+	if (s.g < 0.5) return -1.0;
+	float expected = distance(worldPos, rtEye);
+	if (abs(s.b - expected) > 0.05 * expected + 2.0) return -1.0;
+	return clamp(s.r, 0.0, 1.0);
 }
 
 // ---- Fog: fade towards fogColor with distance from the camera, plus a low mist layer ----
@@ -136,6 +159,6 @@ void main() {
 	vec3 albedo = texture(groundTexture, worldPosition.xz / texScale).rgb;
 
 	// The ground is a flat plane facing +Y
-	vec3 colour = shade(albedo, vec3(0.0, 1.0, 0.0), worldPosition, lightSpacePos);
+	vec3 colour = shade(albedo, vec3(0.0, 1.0, 0.0), worldPosition, lightSpacePos, rayTracedShadow(worldPosition));
 	writeColour(applyFog(colour, worldPosition), 1.0);
 }

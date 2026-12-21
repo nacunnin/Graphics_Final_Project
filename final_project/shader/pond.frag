@@ -7,6 +7,29 @@ uniform vec3 lightDirection;   // unit vector from the scene towards the moon
 uniform vec3 lightIntensity;
 uniform float time;
 
+// ---- Ray traced reflection (the CPU ray tracer in final_project.cpp) ----
+uniform float rtStrength;          // 1 when a ray traced image exists, 0 = use the stand-in below
+uniform mat4  rtViewProj;          // the camera that image was traced with
+uniform float rtDebug;             // 1 = show the raw ray traced image (V key), magenta where there is none
+uniform sampler2D rtReflection;    // rgb = HDR reflection x coverage, a = coverage
+const float REFLECTIVITY = 0.55;   // how much of the water colour is the mirror (the same constant on the CPU side)
+
+// Look up the reflection of a point on the water. The image is a few frames old, so the point is projected with the
+// camera that was used to trace it. valid is 0 if the point was not in that image.
+vec3 rayTracedReflection(vec3 worldPos, out float valid) {
+	valid = 0.0;
+	vec4 c = rtViewProj * vec4(worldPos, 1.0);
+	if (rtStrength < 0.5 || c.w <= 0.0) return vec3(0.0);
+	// The image is a few frames old, so when the camera turns the edge of the screen can be outside of it. Instead of
+	// stopping there (a visible hard edge in the water), the lookup is clamped to the nearest edge pixel: the
+	// reflection changes smoothly, so repeating the edge looks right for the few frames it is needed.
+	vec2 uv = clamp(c.xy / c.w * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+	vec4 s = texture(rtReflection, uv);
+	if (s.a < 0.05) return vec3(0.0);
+	valid = 1.0;
+	return s.rgb / s.a;
+}
+
 // ---- Fog (same as the other shaders) ----
 uniform vec3  cameraPos;
 uniform vec3  fogColor;
@@ -36,14 +59,8 @@ layout(location = 1) out vec4 BrightColor;
 const float BLOOM_THRESHOLD = 2.0;
 
 void main() {
-	// Gentle ripples: the water normal is tilted by a few moving sine waves.
-	// The ray tracer should perturb its reflection normal with the same slopes.
-	vec2 p = worldPosition.xz;
-	float slopeX = 0.020 * cos(p.x * 0.050 + time * 0.8) + 0.015 * cos((p.x + p.y) * 0.090 - time * 1.3);
-	float slopeZ = 0.020 * cos(p.y * 0.060 - time * 0.7) + 0.015 * cos((p.x + p.y) * 0.090 - time * 1.3);
-	vec3 N = normalize(vec3(-slopeX, 1.0, -slopeZ));
-
-	vec3 V = normalize(cameraPos - worldPosition);
+	// The water is perfectly flat (no ripples), so its normal is straight up: the mirror is just
+	// the scene turned upside down. The ray tracer uses the same normal.
 
 	// Water colour: deep and dark in the middle, muddy green in the shallows near the bank
 	vec3 deep    = vec3(0.004, 0.012, 0.020);
@@ -51,23 +68,21 @@ void main() {
 	vec3 base    = mix(deep, shallow, smoothstep(0.55, 1.0, edge));
 	vec3 water   = pow(base, vec3(1.0 / 2.2));                    // to display space
 
-	// Stand-in for a mirror: blend in a sky tint with a constant reflectivity k
-	// (0 = no reflection, 1 = perfect mirror). The CPU ray tracer will replace the sky tint with
-	// real reflections of the trees and the lanterns, using the same blend.
-	float k      = 0.5;
-	vec3 sky     = fogColor * 1.5;                                // the sky is brighter than the horizon fog
-	vec3 colour  = mix(water, sky, k);
+	// Mirror. With the ray tracer on, the reflection is the real thing: the sky, the trees, the rocks, the stags and
+	// the lanterns, traced on the CPU. Without it (T key, or before the first image is ready) it is a stand-in:
+	// a sky tint blended in with a constant reflectivity.
+	float valid;
+	vec3 reflection = rayTracedReflection(worldPosition, valid);
+	vec3 colour;
+	if (valid > 0.5) {
+		colour = mix(toHDR(water), reflection, REFLECTIVITY);
+	} else {
+		// Same blend as above with the horizon colour as the mirror, so there is no visible step between the two
+		colour = mix(toHDR(water), toHDR(fogColor), REFLECTIVITY);
+	}
 
-	// Glint of the moon on the surface
-	vec3 L = lightDirection;
-	vec3 H = normalize(L + V);
-	vec3 glint = lightIntensity * pow(max(dot(N, H), 0.0), 300.0) * 3.0;
-
-	// Everything above was worked out as a display colour, so convert it to HDR and add the glint
-	// on top as real (linear) light. The brightest part of the glint is above the bloom threshold.
-	colour = toHDR(colour) + glint;
-
-	colour = applyFog(colour, worldPosition);
+	if (rtDebug > 0.5) colour = (valid > 0.5) ? reflection : vec3(4.0, 0.0, 4.0);
+	else colour = applyFog(colour, worldPosition);
 
 	// Soft shoreline: fade the water out towards the rim so it does not look like a stain
 	float alpha = 1.0 - smoothstep(0.82, 1.0, edge);

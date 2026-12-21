@@ -26,6 +26,14 @@
 
 #include <random>
 #include <cstdint>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
+#include <memory>
+#include <chrono>
+#include <functional>
+#include "raytracer.h"
 
 #define BUFFER_OFFSET(i) ((char *)NULL + (i))
 
@@ -129,6 +137,36 @@ static void setAO(GLuint program) {
 	glUniform1f(glGetUniformLocation(program, "aoStrength"), ssaoEnabled ? 1.0f : 0.0f);
 }
 
+// ---------------------------------------------------------------------------
+// Ray traced layer (the ray tracer itself is further down, see "CPU ray tracer").
+// It runs on the CPU in the background and produces two small images of the screen:
+//   rtReflection: the mirror reflection seen in the ponds (rgb = HDR colour x coverage, a = coverage)
+//   rtShadow:     how much of the moon is visible from the ground (r = visibility, g = coverage, b = distance from the camera)
+// pond.frag and plane.frag read them (texture units 6 and 7). The images are a few frames old, so the shaders look
+// them up with the view-projection matrix that was used to trace them (rtViewProj), not the current one: that keeps
+// a water point or a ground point glued to its own reflection / shadow while the camera moves.
+// ---------------------------------------------------------------------------
+static bool rayTraceEnabled = true;				// T toggles
+static int rayTraceDownscale = 4;				// the ray traced images are 1/4 of the window size in each direction. U cycles 2, 4, 8
+static bool rtLayerValid = false;				// a finished ray traced image exists
+static glm::mat4 rtLayerViewProj(1.0f);			// the camera that the image was traced with
+static glm::vec3 rtLayerEye(0.0f);				// ... and where its eye was
+static GLuint rtReflectionTex = 0, rtShadowTex = 0;
+static bool rtShadowOnly = false;				// K: ground shadows come from the ray tracer alone (soft, but the shape of the stand-ins). Off: darker of ray tracer and shadow map
+static bool rtDebugView = false;				// V: show the raw ray traced reflection in the ponds (magenta = no image there)
+static int rtWaterPixels = 0, rtGroundPixels = 0;	// what the last finished image covered, for the title bar
+
+static void setRayTraceLayer(GLuint program) {
+	bool on = rayTraceEnabled && rtLayerValid;
+	glUniform1f(glGetUniformLocation(program, "rtStrength"), on ? 1.0f : 0.0f);
+	glUniformMatrix4fv(glGetUniformLocation(program, "rtViewProj"), 1, GL_FALSE, &rtLayerViewProj[0][0]);
+	glUniform3fv(glGetUniformLocation(program, "rtEye"), 1, &rtLayerEye[0]);
+	glUniform1f(glGetUniformLocation(program, "rtShadowOnly"), rtShadowOnly ? 1.0f : 0.0f);
+	glUniform1f(glGetUniformLocation(program, "rtDebug"), rtDebugView ? 1.0f : 0.0f);
+	glUniform1i(glGetUniformLocation(program, "rtReflection"), 6);
+	glUniform1i(glGetUniformLocation(program, "rtShadow"), 7);
+}
+
 // Uniform locations of the geometry-pass programs (the lit vertex shader + gbuffer.frag)
 struct GeoIDs {
 	GLint mvp = -1, model = -1, normal = -1, node = -1, view = -1, texture = -1;
@@ -186,7 +224,6 @@ static glm::vec3 displayToHDR(const glm::vec3 &c) {
 // Animation (as in lab 4)
 static bool playAnimation = true;
 static float playbackSpeed = 1.0f;
-static int animationIndex = 6;
 
 // The skinning shader has a fixed-size joint matrix array
 static const size_t kMaxJoints = 48;
@@ -980,6 +1017,63 @@ struct SSAO {
 	}
 };
 
+// ---------------------------------------------------------------------------
+// The ray tracer needs to know what the camera sees. That is in the G-buffer (view-space position and normal of every
+// pixel, water flagged with w = 2), but at full window size. This shrinks it on the GPU (a nearest-neighbour blit into
+// a small framebuffer, the size of the ray traced image) and reads that small copy back to the CPU.
+// ---------------------------------------------------------------------------
+struct GBufferReadback {
+	GLuint fbo = 0, positionTex = 0, normalTex = 0;
+	int width = 0, height = 0;
+
+	void ensure(int w, int h) {
+		if (w == width && h == height) return;
+		if (fbo) {
+			glDeleteFramebuffers(1, &fbo);
+			GLuint tex[2] = { positionTex, normalTex };
+			glDeleteTextures(2, tex);
+		}
+		width = w;
+		height = h;
+		glGenFramebuffers(1, &fbo);
+		glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+		positionTex = SSAO::makeTexture(w, h, GL_RGBA32F, GL_RGBA);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, positionTex, 0);
+		normalTex = SSAO::makeTexture(w, h, GL_RGBA16F, GL_RGBA);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, normalTex, 0);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+			std::cerr << "G-buffer readback framebuffer is incomplete." << std::endl;
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	}
+
+	// srcFBO is the SSAO G-buffer (srcW x srcH). Row 0 of the output is the bottom row of the screen.
+	void read(GLuint srcFBO, int srcW, int srcH, std::vector<glm::vec4> &position, std::vector<glm::vec4> &normal) {
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, srcFBO);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+		for (int a = 0; a < 2; ++a) {
+			glReadBuffer(GL_COLOR_ATTACHMENT0 + a);
+			glDrawBuffer(GL_COLOR_ATTACHMENT0 + a);
+			glBlitFramebuffer(0, 0, srcW, srcH, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		}
+		position.resize((size_t)width * height);
+		normal.resize((size_t)width * height);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+		glReadBuffer(GL_COLOR_ATTACHMENT0);
+		glReadPixels(0, 0, width, height, GL_RGBA, GL_FLOAT, position.data());
+		glReadBuffer(GL_COLOR_ATTACHMENT1);
+		glReadPixels(0, 0, width, height, GL_RGBA, GL_FLOAT, normal.data());
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	}
+
+	void cleanup() {
+		if (fbo) {
+			glDeleteFramebuffers(1, &fbo);
+			GLuint tex[2] = { positionTex, normalTex };
+			glDeleteTextures(2, tex);
+		}
+	}
+};
+
 // Ground: a flat quad that is lit by the point light and receives shadows (ground.vert / ground.frag)
 struct Plane {
 	glm::vec3 position;		// Position of the plane
@@ -1087,6 +1181,7 @@ struct Plane {
 		setFog(programID);
 		setLanterns(programID);
 			setAO(programID);
+		setRayTraceLayer(programID);
 		glBindVertexArray(vertexArrayID);
 
 		glEnableVertexAttribArray(0);
@@ -1185,7 +1280,7 @@ struct PondInstance {
 };
 
 struct Pond {
-	static const int rimSegments = 64;
+	static const int rimSegments = 128;
 
 	GLuint vertexArrayID;
 	GLuint vertexBufferID;
@@ -1194,6 +1289,7 @@ struct Pond {
 	int indexCount = 0;
 
 	GLuint programID;
+	GLuint gProgramID = 0;		// the G-buffer version (pond.vert + gbuffer_pond.frag)
 	GLuint vpID, centreID, radiusID, phaseID;
 	GLuint lightDirectionID, lightIntensityID, timeID;
 
@@ -1243,6 +1339,8 @@ struct Pond {
 			std::cerr << "Failed to load pond shaders." << std::endl;
 		}
 
+		gProgramID = LoadShadersFromFile("../final_project/shader/pond.vert", "../final_project/shader/gbuffer_pond.frag");
+
 		vpID             = glGetUniformLocation(programID, "VP");
 		centreID         = glGetUniformLocation(programID, "centre");
 		radiusID         = glGetUniformLocation(programID, "radius");
@@ -1260,6 +1358,7 @@ struct Pond {
 
 		glUseProgram(programID);
 		setFog(programID);
+		setRayTraceLayer(programID);
 		glBindVertexArray(vertexArrayID);
 
 		glUniformMatrix4fv(vpID, 1, GL_FALSE, &vp[0][0]);
@@ -1287,12 +1386,33 @@ struct Pond {
 		glBindVertexArray(0);
 	}
 
+	// G-buffer pass (see SSAO): the water goes into the G-buffer too, flagged as water (position w = 2), so the ray
+	// tracer knows which pixels see water and where. The water is drawn solid here, no soft rim.
+	void renderGeometry(const glm::mat4 &vp, const glm::mat4 &view, const std::vector<PondInstance> &ponds) {
+		if (ponds.empty()) return;
+		glUseProgram(gProgramID);
+		glBindVertexArray(vertexArrayID);
+		glUniformMatrix4fv(glGetUniformLocation(gProgramID, "VP"), 1, GL_FALSE, &vp[0][0]);
+		glUniformMatrix4fv(glGetUniformLocation(gProgramID, "viewMatrix"), 1, GL_FALSE, &view[0][0]);
+		glDisable(GL_CULL_FACE);
+		for (const PondInstance &p : ponds) {
+			glm::vec3 centre(p.centre.x, pondY, p.centre.z);
+			glUniform3fv(glGetUniformLocation(gProgramID, "centre"), 1, &centre[0]);
+			glUniform1f(glGetUniformLocation(gProgramID, "radius"), p.radius);
+			glUniform1f(glGetUniformLocation(gProgramID, "phase"), p.phase);
+			glDrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_INT, (void*)0);
+		}
+		glEnable(GL_CULL_FACE);
+		glBindVertexArray(0);
+	}
+
 	void cleanup() {
 		glDeleteBuffers(1, &vertexBufferID);
 		glDeleteBuffers(1, &edgeBufferID);
 		glDeleteBuffers(1, &indexBufferID);
 		glDeleteVertexArrays(1, &vertexArrayID);
 		glDeleteProgram(programID);
+		glDeleteProgram(gProgramID);
 	}
 };
 
@@ -1659,6 +1779,108 @@ void prepareNodeTransforms()
 			boundsMin = lo;
 			boundsMax = hi;
 		}
+	}
+
+	// The model's triangles for the ray tracer, in the file's units with the node transforms applied, in an RTMesh
+	// with a BVH of its own (see raytracer.h). The instances in the world only add their placement and baseScale.
+	// Pine needles and leaves are cut out of their triangles by the texture's alpha, so that is kept too.
+	// Only for static (not skinned) models.
+	std::shared_ptr<RTMesh> rtMesh;
+
+	void buildRTMesh()
+	{
+		auto mesh = std::make_shared<RTMesh>();
+		std::map<int, const RTTexture *> imageToTexture;			// one RTTexture per glTF image, shared by the primitives that use it
+
+		for (size_t n = 0; n < model.nodes.size(); ++n) {
+			const tinygltf::Node &node = model.nodes[n];
+			if (node.mesh < 0) continue;
+			for (const tinygltf::Primitive &prim : model.meshes[node.mesh].primitives) {
+				if (prim.mode != TINYGLTF_MODE_TRIANGLES && prim.mode != -1) continue;
+				auto it = prim.attributes.find("POSITION");
+				if (it == prim.attributes.end()) continue;
+				const tinygltf::Accessor &pa = model.accessors[it->second];
+				if (pa.componentType != TINYGLTF_COMPONENT_TYPE_FLOAT || pa.type != TINYGLTF_TYPE_VEC3) continue;
+				const tinygltf::BufferView &pv = model.bufferViews[pa.bufferView];
+				const unsigned char *pdata = model.buffers[pv.buffer].data.data() + pv.byteOffset + pa.byteOffset;
+				size_t pstride = pa.ByteStride(pv);
+
+				// Texture coordinates, and the texture whose alpha cuts the shape out (alphaMode MASK)
+				const unsigned char *tdata = nullptr;
+				size_t tstride = 0;
+				auto tit = prim.attributes.find("TEXCOORD_0");
+				if (tit != prim.attributes.end()) {
+					const tinygltf::Accessor &ta = model.accessors[tit->second];
+					if (ta.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT && ta.type == TINYGLTF_TYPE_VEC2) {
+						const tinygltf::BufferView &tv = model.bufferViews[ta.bufferView];
+						tdata = model.buffers[tv.buffer].data.data() + tv.byteOffset + ta.byteOffset;
+						tstride = ta.ByteStride(tv);
+					}
+				}
+				const RTTexture *alphaTexture = nullptr;
+				float alphaCutoff = 0.5f;
+				if (tdata && prim.material >= 0) {
+					const tinygltf::Material &mat = model.materials[prim.material];
+					int texIndex = mat.pbrMetallicRoughness.baseColorTexture.index;
+					if (mat.alphaMode == "MASK" && texIndex >= 0 && model.textures[texIndex].source >= 0) {
+						int image = model.textures[texIndex].source;
+						auto found = imageToTexture.find(image);
+						if (found == imageToTexture.end()) {
+							const tinygltf::Image &img = model.images[image];
+							auto tex = std::make_unique<RTTexture>();
+							tex->width = img.width; tex->height = img.height; tex->channels = img.component;
+							tex->pixels = img.image;
+							found = imageToTexture.emplace(image, tex.get()).first;
+							mesh->textures.push_back(std::move(tex));
+						}
+						alphaTexture = found->second;
+						alphaCutoff = (float)mat.alphaCutoff;
+					}
+				}
+
+				auto vertex = [&](size_t i) {
+					const float *f = reinterpret_cast<const float *>(pdata + i * pstride);
+					return glm::vec3(nodeGlobalTransforms[n] * glm::vec4(f[0], f[1], f[2], 1.0f));
+				};
+				auto texcoord = [&](size_t i) {
+					if (!tdata) return glm::vec2(0.0f);
+					const float *f = reinterpret_cast<const float *>(tdata + i * tstride);
+					return glm::vec2(f[0], f[1]);
+				};
+
+				size_t count = pa.count;
+				std::vector<size_t> index;
+				if (prim.indices >= 0) {
+					const tinygltf::Accessor &ia = model.accessors[prim.indices];
+					const tinygltf::BufferView &iv = model.bufferViews[ia.bufferView];
+					const unsigned char *idata = model.buffers[iv.buffer].data.data() + iv.byteOffset + ia.byteOffset;
+					size_t istride = ia.ByteStride(iv);
+					index.resize(ia.count);
+					for (size_t i = 0; i < ia.count; ++i) {
+						const unsigned char *q = idata + i * istride;
+						if (ia.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) index[i] = *q;
+						else if (ia.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) index[i] = *reinterpret_cast<const unsigned short *>(q);
+						else index[i] = *reinterpret_cast<const unsigned int *>(q);
+					}
+				} else {
+					index.resize(count);
+					for (size_t i = 0; i < count; ++i) index[i] = i;
+				}
+				for (size_t i = 0; i + 2 < index.size(); i += 3) {
+					size_t a = index[i], b = index[i + 1], c = index[i + 2];
+					if (a >= count || b >= count || c >= count) continue;
+					glm::vec3 va = vertex(a), vb = vertex(b), vc = vertex(c);
+					if (glm::length(glm::cross(vb - va, vc - va)) < 1e-9f) continue;		// no area: nothing to hit
+					RTPrim t = RTPrim::triangle(va, vb, vc, glm::vec3(0.5f));
+					t.uv0 = texcoord(a); t.uv1 = texcoord(b); t.uv2 = texcoord(c);
+					t.alphaTexture = alphaTexture;
+					t.alphaCutoff = alphaCutoff;
+					mesh->prims.push_back(t);
+				}
+			}
+		}
+		mesh->finish();
+		rtMesh = mesh;
 	}
 
 	// Put the asset's light at the centre of the node with this name (the lantern's glass), in the file's
@@ -2111,13 +2333,51 @@ void prepareNodeTransforms()
 // ---------------------------------------------------------------------------
 // Props: placed copies of assets. A cell generator will produce these for the infinite scene.
 // ---------------------------------------------------------------------------
-enum AssetType { ASSET_PINE, ASSET_LANTERN, ASSET_ROCK, ASSET_CLOVER, ASSET_GRASS, ASSET_MUSHROOM, ASSET_COUNT };
+enum AssetType { ASSET_PINE, ASSET_LANTERN, ASSET_ROCK, ASSET_CLOVER, ASSET_GRASS, ASSET_FERN, ASSET_MUSHROOM, ASSET_COUNT };
+
+// Every glTF that is loaded. Models with the same type are variants of each other: the generator picks one at
+// random for every prop, so the forest does not repeat itself. The second number is the scale that brings the file to
+// its size in the world, and can be different for every model. A file that is missing is skipped (it is reported when
+// the program starts) and the generator uses the variants that did load.
+struct ModelDef { int type; const char *file; float baseScale; };
+static const ModelDef kModels[] = {
+	{ ASSET_PINE,     "../final_project/model/Pine/Pine_1.gltf", 50.0f },
+	{ ASSET_PINE,     "../final_project/model/Pine/Pine_2.gltf", 50.0f },
+	{ ASSET_PINE,     "../final_project/model/Pine/Pine_3.gltf", 50.0f },
+	{ ASSET_PINE,     "../final_project/model/Pine/Pine_4.gltf", 50.0f },
+	{ ASSET_PINE,     "../final_project/model/Pine/Pine_5.gltf", 50.0f },
+	{ ASSET_LANTERN,  "../final_project/model/Lantern/Lantern.gltf", 10.0f },
+	{ ASSET_ROCK,     "../final_project/model/Rock/Rock_Medium_1.gltf", 20.0f },
+	{ ASSET_ROCK,     "../final_project/model/Rock/Rock_Medium_2.gltf", 20.0f },
+	{ ASSET_ROCK,     "../final_project/model/Rock/Rock_Medium_3.gltf", 20.0f },
+	{ ASSET_MUSHROOM, "../final_project/model/Foliage/Mushroom_Common.gltf", 80.0f },
+	{ ASSET_GRASS,    "../final_project/model/Foliage/Grass_Common_Tall.gltf", 50.0f },
+	{ ASSET_GRASS,    "../final_project/model/Foliage/Grass_Common_Short.gltf", 50.0f },
+	{ ASSET_FERN,     "../final_project/model/Foliage/Fern_1.gltf", 50.0f },
+	{ ASSET_CLOVER,   "../final_project/model/Foliage/Clover_1.gltf", 50.0f },
+	{ ASSET_CLOVER,   "../final_project/model/Foliage/Clover_2.gltf", 50.0f },
+};
+static const int kModelCount = (int)(sizeof(kModels) / sizeof(kModels[0]));
+
+// Filled in main() once the models are loaded
+static std::vector<glm::vec3> modelSize(kModelCount, glm::vec3(50.0f));	// width, height, depth in world units, for the spacing
+static std::vector<glm::vec3> modelBoundsMin(kModelCount, glm::vec3(-25.0f, 0.0f, -25.0f));	// the box around each model (world units, before the instance's scale), for the ray tracer
+static std::vector<glm::vec3> modelBoundsMax(kModelCount, glm::vec3(25.0f, 50.0f, 25.0f));
+static std::vector<int> typeSlots[ASSET_COUNT];							// for each type: the indices (into kModels) of the models that loaded
 
 struct PropInstance {
-	int type;				// AssetType, index into the asset array
+	int type;				// AssetType
+	int slot;				// which model: index into kModels
 	glm::vec3 position;
 	float yaw;				// rotation about the Y axis, radians
-	float scale;			// uniform multiplier on the asset's baseScale
+	float scale;			// uniform multiplier on the model's baseScale
+};
+
+// A stag that a cell asks for. What it does (eat, walk) is decided by StagBehaviour, further down.
+struct StagSpawn {
+	int cx, cz;				// the cell it belongs to
+	glm::vec2 position;		// the middle of its clearing
+	float yaw;
 };
 
 static glm::mat4 placementMatrix(const PropInstance &p) {
@@ -2126,20 +2386,20 @@ static glm::mat4 placementMatrix(const PropInstance &p) {
 	return glm::scale(m, glm::vec3(p.scale));
 }
 
-// Draw every prop, grouped by asset so each asset's program and light state is set once per pass
-static void drawProps(Model *assets, const std::vector<PropInstance> &props,
+// Draw every prop, grouped by model so each model's program and light state is set once per pass
+static void drawProps(Model *models, const std::vector<PropInstance> &props,
 					  const glm::mat4 &vp, const glm::mat4 &lightVP,
 					  int pass, GLuint shadowTexture, const glm::vec3 &lightDir)
 {
-	for (int t = 0; t < ASSET_COUNT; ++t) {
+	for (int m = 0; m < kModelCount; ++m) {
 		bool begun = false;
 		for (const PropInstance &p : props) {
-			if (p.type != t) continue;
+			if (p.slot != m) continue;
 			if (!begun) {
-				assets[t].beginPass(pass, shadowTexture, lightDir);
+				models[m].beginPass(pass, shadowTexture, lightDir);
 				begun = true;
 			}
-			assets[t].drawInstance(vp, lightVP, placementMatrix(p));
+			models[m].drawInstance(vp, lightVP, placementMatrix(p));
 		}
 	}
 }
@@ -2149,52 +2409,55 @@ static void drawProps(Model *assets, const std::vector<PropInstance> &props,
 // integer coordinates, so a cell always looks the same and nothing has to be stored or recycled:
 // when the camera enters a new cell the cells around it are simply generated again.
 // ---------------------------------------------------------------------------
-static const float cellSize = 300.0f;			// world units
-static const int cellRadius = 4;				// R: cells loaded around the camera in each direction (9 x 9 cells)
+static const float cellSize = 900.0f;			// world units. Big enough for a very large pond and a clearing
+static const int cellRadius = 2;				// R: cells loaded around the camera in each direction (5 x 5 cells)
 												// fogEnd must stay <= (cellRadius - 1) * cellSize, so nothing pops in
 static const uint32_t worldSeed = 1337u;		// change it for a different world
 
 // Density and spacing tuning. Spacing comes from the real size of each asset (measured from its glTF when
-// it loads, see assetSize), so these numbers do not depend on the units of the model files.
-static const float treeSpacing = 1.3f;			// distance between tree centres in units of "both crown radii": 1 = crowns just touch
+// it loads, see modelSize), so these numbers do not depend on the units of the model files.
+static const float treeSpacing = 0.8f;			// distance between tree centres in units of "both crown radii": 1 = crowns just touch
+static const float edgeFraction = 0.7f;			// how much of its crown an instance may hang over the edge of its cell (cells do not see each other)
 static const float propSpacing = 1.2f;			// the same for everything else (rocks, plants, lanterns)
-static const int treeAttempts = 5;				// placement attempts per cell. The spacing rule rejects some of them,
-static const int rockAttempts = 2;				// so these are upper limits and the real counts are lower.
-static const int grassAttempts = 4;
-static const int cloverAttempts = 3;
-static const int mushroomAttempts = 2;
-static const float pondChance = 0.12f;			// chance that a cell has a pond
-static const float lanternChance = 0.12f;
+static const int treeAttempts = 80;				// placement attempts per cell. The spacing rule and the forest density (below)
+static const int mushroomAttempts = 12;			// (the attempts are upper limits, the spacing rule rejects some of them)
+
+// Ground cover grows in patches: a small group of grass, clover, ferns and rocks in the same spot, instead of
+// single plants spread over the whole cell. A patch is a disc, and its members are placed inside it.
+static const int patchesMin = 8;				// patches per cell (random between the two)
+static const int patchesMax = 16;
+static const float patchRadiusMin = 60.0f;		// world units
+static const float patchRadiusMax = 110.0f;
+static const int patchMembersMin = 12;			// placement attempts per patch
+static const int patchMembersMax = 20;
+static const float patchSpacing = 0.3f;		// spacing between two members of a patch: small, so the plants overlap into a thicket
+static const float pondChance = 0.45f;			// chance that a cell has a pond
+static const float pondRadiusMin = 220.0f;		// world units, before the shoreline wobble. A pond has to fit in its cell:
+static const float pondRadiusMax = 320.0f;		// 1.25 * radius must stay below half a cell
+static const float lanternChance = 0.4f;
 static const float pondLanternChance = 0.5f;	// chance that a pond has a lantern on its bank
 
-// Size of each asset in world units (width, height, depth), measured in main() once the assets are loaded.
-// These defaults are only used until then.
-static glm::vec3 assetSize[ASSET_COUNT] = {
-	glm::vec3(120.0f, 450.0f, 120.0f),	// pine
-	glm::vec3(30.0f, 60.0f, 30.0f),		// lantern
-	glm::vec3(50.0f, 35.0f, 50.0f),		// rock
-	glm::vec3(30.0f, 10.0f, 30.0f),		// clover
-	glm::vec3(40.0f, 30.0f, 40.0f),		// grass
-	glm::vec3(25.0f, 25.0f, 25.0f),		// mushroom
-};
+// Open areas. A smooth noise over the whole world says how much forest there is at any point:
+// 1 = full forest, 0 = open meadow. It depends only on the position, so it needs no cell to know its neighbours
+// and the world stays seamless. Where it is low, trees are rare and rocks and grass thin out.
+static const float clearingScale = 1100.0f;		// world units: roughly the size of one open area. Bigger = fewer, larger clearings
+static const float clearingLow = 0.38f;			// the noise value below which it is completely open
+static const float clearingHigh = 0.56f;		// ... and above which it is full forest. Raise both for more open ground
 
-// The stag stands in a clearing, so nothing is generated on top of it
-static const glm::vec2 kStagClearingCentre(-150.0f, -250.0f);
+// Stags. Some cells have a stag, standing in a clearing of its own: nothing else is generated inside it.
+// The cell in front of the start camera always has one (at kStagStartPosition), so there is one to see at the start.
+static const float stagChance = 0.25f;			// chance that a cell has a stag. Some fail (no room next to a pond), so it is about one in every 7 cells
 static const float kStagClearingRadius = 220.0f;
+static const int kStagStartCellX = -1, kStagStartCellZ = -1;
+static const glm::vec2 kStagStartPosition(-300.0f, -300.0f);
 
-// Draw distance per asset type. Between fadeStart and maxDist the instance shrinks to nothing, so
-// small props that are drawn over a shorter range than the fog does not hide still never pop.
-struct DrawRange { float fadeStart; float maxDist; };
-static const DrawRange kDrawRange[ASSET_COUNT] = {
-	{ 1.0e8f, 2.0e8f },		// pine: always drawn, the fog hides the edge
-	{ 1.0e8f, 2.0e8f },		// lantern
-	{ 550.0f, 700.0f },		// rock
-	{ 350.0f, 500.0f },		// clover
-	{ 350.0f, 500.0f },		// grass
-	{ 350.0f, 500.0f },		// mushroom
-};
+// Small props are not drawn beyond the distance where the fog hides them completely (fogEnd plus this margin,
+// see buildDrawLists), so they never pop in or out of view. Pines and lanterns are always drawn, they are big
+// and the lanterns glow through the fog.
+static const bool kCullBeyondFog[ASSET_COUNT] = { false, false, true, true, true, true, true };
+static const float kFogCullMargin = 100.0f;
 // Only larger props are drawn into the shadow map
-static const bool kCastsShadow[ASSET_COUNT] = { true, true, true, false, false, false };
+static const bool kCastsShadow[ASSET_COUNT] = { true, true, true, false, false, false, false };
 
 static float rand01(std::mt19937 &rng) {
 	return (rng() >> 8) * (1.0f / 16777216.0f);
@@ -2202,6 +2465,43 @@ static float rand01(std::mt19937 &rng) {
 
 static float randRange(std::mt19937 &rng, float lo, float hi) {
 	return lo + (hi - lo) * rand01(rng);
+}
+
+// Value noise: a random number at every integer point of the plane, smoothly blended in between
+static float hashPoint(int x, int z) {
+	uint32_t h = (uint32_t)x * 374761393u + (uint32_t)z * 668265263u + worldSeed * 2246822519u;
+	h = (h ^ (h >> 13)) * 1274126177u;
+	h ^= h >> 16;
+	return (h & 0xFFFFFFu) * (1.0f / 16777216.0f);
+}
+static float valueNoise(float x, float z) {
+	float fx = floor(x), fz = floor(z);
+	int ix = (int)fx, iz = (int)fz;
+	float tx = glm::smoothstep(0.0f, 1.0f, x - fx), tz = glm::smoothstep(0.0f, 1.0f, z - fz);
+	float a = glm::mix(hashPoint(ix, iz),     hashPoint(ix + 1, iz),     tx);
+	float b = glm::mix(hashPoint(ix, iz + 1), hashPoint(ix + 1, iz + 1), tx);
+	return glm::mix(a, b, tz);
+}
+
+// 1 = forest, 0 = open meadow, at a world position (xz). Two noise scales, so the open areas are not just round blobs.
+static float forestDensity(const glm::vec2 &p) {
+	float n = 0.65f * valueNoise(p.x / clearingScale, p.y / clearingScale)
+			+ 0.35f * valueNoise(p.x / (0.37f * clearingScale) + 17.0f, p.y / (0.37f * clearingScale) + 43.0f);
+	return glm::smoothstep(clearingLow, clearingHigh, n);
+}
+
+// Chance that a placement attempt of this type is kept at p. Trees need forest, rocks and grass are only thinned.
+static float keepChance(int type, const glm::vec2 &p) {
+	float d = forestDensity(p);
+	switch (type) {
+		case ASSET_PINE:     return d;
+		case ASSET_MUSHROOM: return d;
+		case ASSET_FERN:
+		case ASSET_ROCK:     return 0.35f + 0.65f * d;
+		case ASSET_GRASS:
+		case ASSET_CLOVER:   return 0.25f + 0.75f * d;
+		default:             return 1.0f;
+	}
 }
 
 // Random point inside a cell, at least 'margin' from its edges
@@ -2213,7 +2513,7 @@ static glm::vec2 randPointInCell(std::mt19937 &rng, const glm::vec2 &cellMin, fl
 
 // Generate one cell. Everything stays inside the cell, so cells do not depend on each other.
 // Placement is "dart throwing": pick a random spot and keep it only if it has enough room.
-static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::vector<PondInstance> &ponds)
+static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::vector<PondInstance> &ponds, std::vector<StagSpawn> &stags)
 {
 	std::seed_seq seed{ (uint32_t)cx, (uint32_t)cz, worldSeed };
 	std::mt19937 rng(seed);
@@ -2222,21 +2522,25 @@ static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::
 	const glm::vec2 cellCentre = cellMin + glm::vec2(0.5f * cellSize);
 	const float twoPi = glm::two_pi<float>();
 
+	// The stag of this cell, if it has one. The start cell has it fixed, the others get it after their pond (below).
+	bool hasStag = (cx == kStagStartCellX && cz == kStagStartCellZ);
+	glm::vec2 stagCentre = kStagStartPosition;
+	float stagYaw = glm::radians(60.0f);
 	auto inClearing = [&](const glm::vec2 &p, float pad) {
-		return glm::distance(p, kStagClearingCentre) < kStagClearingRadius + pad;
+		return hasStag && glm::distance(p, stagCentre) < kStagClearingRadius + pad;
 	};
 	auto insideCell = [&](const glm::vec2 &p, float margin) {
 		return p.x >= cellMin.x + margin && p.x <= cellMin.x + cellSize - margin &&
 			   p.y >= cellMin.y + margin && p.y <= cellMin.y + cellSize - margin;
 	};
 
-	// --- Pond: at most one per cell. Cell (0, 1) always has one, in front of the start camera. ---
+	// --- Pond: at most one per cell. Cell (0, 0) always has one, next to the start camera. ---
 	float pondRoll = rand01(rng);
-	bool hasPond = (cx == 0 && cz == 1) || pondRoll < pondChance;
+	bool hasPond = (cx == 0 && cz == 0) || pondRoll < pondChance;
 	glm::vec2 pondCentre(0.0f);
 	float pondRadius = 0.0f;
 	if (hasPond) {
-		pondRadius = randRange(rng, 60.0f, 95.0f);
+		pondRadius = randRange(rng, pondRadiusMin, pondRadiusMax);
 		float extent = pondRadius * 1.25f;						// the shoreline wobble reaches about 1.21 x radius
 		float jitter = glm::max(0.0f, 0.5f * cellSize - extent - 5.0f);
 		float jx = randRange(rng, -jitter, jitter);
@@ -2250,17 +2554,38 @@ static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::
 		}
 	}
 
+	// A stag in some cells: its clearing has to fit inside the cell and stay out of the pond
+	if (!hasStag && rand01(rng) < stagChance) {
+		for (int i = 0; i < 20; ++i) {
+			glm::vec2 p = randPointInCell(rng, cellMin, kStagClearingRadius + 10.0f);
+			if (hasPond && glm::distance(p, pondCentre) < pondRadius * 1.25f + kStagClearingRadius) continue;
+			hasStag = true;
+			stagCentre = p;
+			stagYaw = randRange(rng, 0.0f, twoPi);
+			break;
+		}
+	}
+	if (hasStag) stags.push_back({ cx, cz, stagCentre, stagYaw });
+
 	// What has been placed in this cell so far, for the spacing rule
-	struct Placed { glm::vec2 p; int type; float crown; float block; };
+	struct Placed { glm::vec2 p; int type; float crown; float block; bool inPatch; };
 	std::vector<Placed> placed;
+
+	// Pick one of the loaded variants of a type at random (-1 if none loaded)
+	auto pickSlot = [&](int type) {
+		const std::vector<int> &slots = typeSlots[type];
+		if (slots.empty()) return -1;
+		return slots[std::min((int)(rand01(rng) * slots.size()), (int)slots.size() - 1)];
+	};
 
 	// crown = how far an instance spreads, block = how much ground it keeps free around its centre.
 	// Plants may grow under a tree's crown, so for a tree only the trunk (30% of the crown) blocks them.
-	auto crownRadius = [&](int type, float scale) {
-		return 0.5f * std::max(assetSize[type].x, assetSize[type].z) * scale;
+	// Both come from the size of the chosen model, so the variants are spaced by their own size.
+	auto crownRadius = [&](int slot, float scale) {
+		return 0.5f * std::max(modelSize[slot].x, modelSize[slot].z) * scale;
 	};
-	auto blockRadius = [&](int type, float scale) {
-		float r = crownRadius(type, scale);
+	auto blockRadius = [&](int type, int slot, float scale) {
+		float r = crownRadius(slot, scale);
 		if (type == ASSET_PINE) return 0.3f * r;		// only the trunk
 		if (type == ASSET_LANTERN) return 0.2f * r;		// only the pole, the arm and lantern hang in the air
 		return r;
@@ -2268,62 +2593,85 @@ static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::
 
 	// Add an instance if it has room: inside the cell (the whole crown, so cells never overlap each other),
 	// outside the clearing and the water, and far enough from everything already placed.
-	auto tryPlace = [&](int type, const glm::vec2 &p, float scale, bool avoidPond) {
-		float crown = crownRadius(type, scale);
-		float block = blockRadius(type, scale);
+	// 'natural' placements also have to pass the forest density: no trees in a meadow.
+	auto tryPlace = [&](int type, int slot, const glm::vec2 &p, float scale, bool avoidPond, bool natural, bool inPatch = false) {
+		if (slot < 0) return false;
+		float crown = crownRadius(slot, scale);
+		float block = blockRadius(type, slot, scale);
 		// A lantern's arm only reaches about 60 units from its pole, much less than its "crown" (half the largest size)
-		float edge = (type == ASSET_LANTERN) ? 40.0f : std::min(crown, 0.35f * cellSize);
+		float edge = (type == ASSET_LANTERN) ? 40.0f : std::min(edgeFraction * crown, 0.35f * cellSize);
 		if (!insideCell(p, edge)) return false;
 		if (inClearing(p, block)) return false;
 		if (avoidPond && hasPond && glm::distance(p, pondCentre) < pondRadius * 1.25f + block) return false;
+		if (natural && rand01(rng) > keepChance(type, p)) return false;
 		for (const Placed &o : placed) {
+			// two members of a patch may overlap (that is what makes it a thicket), anything else keeps its distance
 			float need = (type == ASSET_PINE && o.type == ASSET_PINE)
 				? (crown + o.crown) * treeSpacing
-				: (block + o.block) * propSpacing;
+				: (block + o.block) * ((inPatch && o.inPatch) ? patchSpacing : propSpacing);
 			if (glm::distance(p, o.p) < need) return false;
 		}
-		placed.push_back({ p, type, crown, block });
+		placed.push_back({ p, type, crown, block, inPatch });
 		float yaw = randRange(rng, 0.0f, twoPi);
-		props.push_back({ type, glm::vec3(p.x, 0.0f, p.y), yaw, scale });
+		props.push_back({ type, slot, glm::vec3(p.x, 0.0f, p.y), yaw, scale });
 		return true;
 	};
 
-	// One placement attempt at a random spot in the cell
+	// One placement attempt at a random spot in the cell, with a random variant of the type
 	auto attempt = [&](int type, float scaleLo, float scaleHi) {
+		int slot = pickSlot(type);
+		if (slot < 0) return;
 		float scale = randRange(rng, scaleLo, scaleHi);
-		float margin = std::min(crownRadius(type, scale), 0.35f * cellSize);
+		float margin = std::min(edgeFraction * crownRadius(slot, scale), 0.35f * cellSize);
 		glm::vec2 p = randPointInCell(rng, cellMin, margin);
-		tryPlace(type, p, scale, true);
+		tryPlace(type, slot, p, scale, true, true);
 	};
 
 	// A lantern on the bank of the pond, so its light and glow are reflected in the water. It goes first, so the
-	// trees are placed around it. The pond in front of the start camera (cell 0, 1) always has one.
-	if (hasPond && ((cx == 0 && cz == 1) || rand01(rng) < pondLanternChance)) {
-		for (int i = 0; i < 16; ++i) {
+	// trees are placed around it. The pond next to the start camera (cell 0, 0) always has one.
+	if (hasPond && ((cx == 0 && cz == 0) || rand01(rng) < pondLanternChance)) {
+		for (int i = 0; i < 24; ++i) {
 			float a = randRange(rng, 0.0f, twoPi);
 			float r = pondRadius * 1.25f + randRange(rng, 25.0f, 50.0f);
-			if (tryPlace(ASSET_LANTERN, pondCentre + r * glm::vec2(cos(a), sin(a)), 1.0f, false)) break;
+			if (tryPlace(ASSET_LANTERN, pickSlot(ASSET_LANTERN), pondCentre + r * glm::vec2(cos(a), sin(a)), 1.0f, false, false)) break;
 		}
 	}
 
 	// Trees first, so everything else is placed around them
 	for (int i = 0; i < treeAttempts; ++i)  attempt(ASSET_PINE, 0.8f, 1.3f);
-	for (int i = 0; i < rockAttempts; ++i)  attempt(ASSET_ROCK, 0.6f, 1.4f);
 
-	// Rocks on the bank of the pond, just outside the shoreline wobble
-	if (hasPond) {
-		int bankRocks = 3 + (int)randRange(rng, 0.0f, 2.99f);		// 3 to 5
-		for (int i = 0; i < bankRocks; ++i) {
+	// Ground cover in patches. The centre stays far enough from the cell edge that the whole patch fits inside
+	// the cell, so a patch is never cut off at the border with the next cell.
+	int patchCount = patchesMin + (int)(rand01(rng) * (patchesMax - patchesMin + 1));
+	for (int k = 0; k < patchCount; ++k) {
+		float patchRadius = randRange(rng, patchRadiusMin, patchRadiusMax);
+		glm::vec2 patchCentre = randPointInCell(rng, cellMin, patchRadius + 40.0f);
+		float d = forestDensity(patchCentre);
+
+		// What the patch is made of. Ferns like the forest, grass likes open ground: the weights follow the
+		// forest density at the centre of the patch. Every patch still has all of them.
+		float wGrass = 0.40f - 0.20f * d;
+		float wClover = 0.20f;
+		float wFern = 0.10f + 0.30f * d;
+		float wRock = 0.10f;
+		float total = wGrass + wClover + wFern + wRock;
+
+		int members = patchMembersMin + (int)(rand01(rng) * (patchMembersMax - patchMembersMin + 1));
+		for (int i = 0; i < members; ++i) {
+			float roll = rand01(rng) * total;
+			int type = ASSET_ROCK;
+			if      (roll < wGrass)                   type = ASSET_GRASS;
+			else if (roll < wGrass + wClover)         type = ASSET_CLOVER;
+			else if (roll < wGrass + wClover + wFern) type = ASSET_FERN;
+
+			// Distance from the centre = radius x a random number: the members crowd towards the middle
+			// and thin out at the edge, so the patch has a soft border.
 			float a = randRange(rng, 0.0f, twoPi);
-			float r = pondRadius * randRange(rng, 1.3f, 1.4f);
-			float scale = randRange(rng, 0.5f, 1.1f);
-			tryPlace(ASSET_ROCK, pondCentre + r * glm::vec2(cos(a), sin(a)), scale, false);
+			float r = patchRadius * rand01(rng);
+			float scale = (type == ASSET_ROCK) ? randRange(rng, 0.6f, 1.2f) : randRange(rng, 0.8f, 1.3f);
+			tryPlace(type, pickSlot(type), patchCentre + r * glm::vec2(cos(a), sin(a)), scale, true, false, true);
 		}
 	}
-
-	// Ground cover
-	for (int i = 0; i < grassAttempts; ++i)  attempt(ASSET_GRASS, 0.8f, 1.3f);
-	for (int i = 0; i < cloverAttempts; ++i) attempt(ASSET_CLOVER, 0.8f, 1.3f);
 
 	// Mushrooms, usually at the foot of a tree
 	std::vector<Placed> trees;
@@ -2337,35 +2685,37 @@ static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::
 		float a = randRange(rng, 0.0f, twoPi);
 		float r = trees[t].crown * randRange(rng, 0.35f, 0.8f);
 		float scale = randRange(rng, 0.8f, 1.3f);
-		tryPlace(ASSET_MUSHROOM, trees[t].p + r * glm::vec2(cos(a), sin(a)), scale, true);
+		tryPlace(ASSET_MUSHROOM, pickSlot(ASSET_MUSHROOM), trees[t].p + r * glm::vec2(cos(a), sin(a)), scale, true, false);
 	}
 
 	// A lantern now and then
 	float lanternRoll = rand01(rng);
 	glm::vec2 lanternPos = randPointInCell(rng, cellMin, 30.0f);
 	if (lanternRoll < lanternChance) {
-		tryPlace(ASSET_LANTERN, lanternPos, 1.0f, true);
+		tryPlace(ASSET_LANTERN, pickSlot(ASSET_LANTERN), lanternPos, 1.0f, true, false);
 	}
 }
 
 // Generate all cells within cellRadius of the camera's cell
-static void loadCells(int camCellX, int camCellZ, std::vector<PropInstance> &props, std::vector<PondInstance> &ponds)
+static void loadCells(int camCellX, int camCellZ, std::vector<PropInstance> &props, std::vector<PondInstance> &ponds, std::vector<StagSpawn> &stags)
 {
 	props.clear();
 	ponds.clear();
+	stags.clear();
 	for (int dz = -cellRadius; dz <= cellRadius; ++dz) {
 		for (int dx = -cellRadius; dx <= cellRadius; ++dx) {
-			generateCell(camCellX + dx, camCellZ + dz, props, ponds);
+			generateCell(camCellX + dx, camCellZ + dz, props, ponds, stags);
 		}
 	}
 }
 
 // Every frame: decide what is actually drawn from the loaded cells.
-//  - small props shrink away over their draw range (see kDrawRange)
+//  - small props (rocks, plants) are not drawn beyond cullDistance. That is where the fog has hidden them
+//    completely, so they just stop being drawn, nothing shrinks or pops
 //  - the shadow list only has larger props inside the shadow box, including ones behind the camera
 //  - the main list also skips far props that are clearly behind the camera
 static void buildDrawLists(const std::vector<PropInstance> &world, const glm::vec3 &eye, const glm::vec3 &forward,
-						   const glm::mat4 &lightView,
+						   const glm::mat4 &lightView, float cullDistance,
 						   std::vector<PropInstance> &visible, std::vector<PropInstance> &shadowCasters)
 {
 	visible.clear();
@@ -2375,34 +2725,30 @@ static void buildDrawLists(const std::vector<PropInstance> &world, const glm::ve
 		glm::vec3 toProp = p.position - eye;
 		float dist = glm::length(glm::vec2(toProp.x, toProp.z));
 
-		const DrawRange &range = kDrawRange[p.type];
-		float scale = p.scale * (1.0f - glm::smoothstep(range.fadeStart, range.maxDist, dist));
-		if (scale < 0.02f) continue;
-
-		PropInstance q = p;
-		q.scale = scale;
+		if (kCullBeyondFog[p.type] && dist > cullDistance) continue;
 
 		// The shadow box is long along the ground towards the moon (about 1800 units), so test in light space
 		glm::vec4 l = lightView * glm::vec4(p.position, 1.0f);
 		if (kCastsShadow[p.type] && fabs(l.x) < shadowExtent + 100.0f && fabs(l.y) < shadowExtent + 100.0f) {
-			shadowCasters.push_back(q);
+			shadowCasters.push_back(p);
 		}
 
 		// Far and clearly behind the camera: skip. Nothing near the camera is ever skipped.
 		if (dist > 400.0f && glm::dot(glm::normalize(toProp), forward) < -0.3f) continue;
 
-		visible.push_back(q);
+		visible.push_back(p);
 	}
 }
 
 // Every frame: the lights are the lanterns nearest to the camera. A lantern far away has no light left
 // (it is zero beyond lanternRange), so the nearest few are all that is ever needed and nothing pops.
-static void gatherLanternLights(const std::vector<PropInstance> &world, const Model &lantern, const glm::vec3 &eye)
+static void gatherLanternLights(const std::vector<PropInstance> &world, const Model *models, const glm::vec3 &eye)
 {
 	struct Candidate { float d2; glm::vec3 pos; };
 	std::vector<Candidate> found;
 	for (const PropInstance &p : world) {
 		if (p.type != ASSET_LANTERN) continue;
+		const Model &lantern = models[p.slot];
 		// The light sits at the lantern's glass: the asset's light position, scaled and placed like the lantern
 		glm::mat4 m = glm::scale(placementMatrix(p), glm::vec3(lantern.baseScale));
 		glm::vec3 pos = glm::vec3(m * glm::vec4(lantern.lightLocal, 1.0f));
@@ -2782,12 +3128,27 @@ struct MyBot {
 		}
 	}
 
-	void update(float time) {
+	// Animations that do not exist are wrapped into range, so a wrong clip number cannot crash
+	int clampClip(int clip) const {
+		return model.animations.empty() ? 0 : clip % (int)model.animations.size();
+	}
+
+	// How long one loop of a clip lasts: its last keyframe time
+	float clipDuration(int clip) const {
+		if (animationObjects.empty()) return 1.0f;
+		float d = 0.0f;
+		for (const SamplerObject &sampler : animationObjects[clampClip(clip)].samplers) {
+			if (!sampler.input.empty()) d = std::max(d, sampler.input.back());
+		}
+		return d > 0.0f ? d : 1.0f;
+	}
+
+	// Pose the skeleton at 'time' seconds into animation 'clip'
+	void update(int clip, float time) {
 
 		if (!loaded || model.animations.size() == 0) return;
 
-		// The stag has several animations (idle, walk, run ...). Switch with the N key.
-		int index = animationIndex % (int)model.animations.size();
+		int index = clampClip(clip);
 		if (index != lastAnimationShown) {
 			std::cout << "Playing animation " << index << ": " << model.animations[index].name << std::endl;
 			lastAnimationShown = index;
@@ -2810,6 +3171,92 @@ struct MyBot {
 
 		updateAnimation(model, animation, animationObject, time, nodeTransforms);
 		updateSkinning(nodeTransforms);
+	}
+
+	// The stag in its current pose (the last update() call) as triangles for the ray tracer, in its own space: the
+	// same linear blend skinning that the vertex shader does, done on the CPU. The caller places it with the stag's
+	// matrix. Skinned meshes follow the joint matrices; the others (the horns) their node's transform.
+	std::shared_ptr<RTMesh> buildPosedRTMesh() const
+	{
+		auto mesh = std::make_shared<RTMesh>();
+		if (!loaded || skinObjects.empty()) return mesh;
+		const std::vector<glm::mat4> &joints = skinObjects[0].jointMatrices;
+
+		std::function<void(int)> visit = [&](int nodeIndex) {
+			const tinygltf::Node &node = model.nodes[nodeIndex];
+			if (node.mesh >= 0 && node.mesh < (int)model.meshes.size()) {
+				for (const tinygltf::Primitive &prim : model.meshes[node.mesh].primitives) {
+					auto pit = prim.attributes.find("POSITION");
+					if (prim.indices < 0 || pit == prim.attributes.end()) continue;
+					if (prim.mode != TINYGLTF_MODE_TRIANGLES && prim.mode != -1) continue;
+					const tinygltf::Accessor &pa = model.accessors[pit->second];
+					if (pa.componentType != TINYGLTF_COMPONENT_TYPE_FLOAT || pa.type != TINYGLTF_TYPE_VEC3) continue;
+					const tinygltf::BufferView &pv = model.bufferViews[pa.bufferView];
+					const unsigned char *pdata = model.buffers[pv.buffer].data.data() + pv.byteOffset + pa.byteOffset;
+					size_t pstride = pa.ByteStride(pv);
+
+					// Joints and weights (only for skinned nodes)
+					const unsigned char *jdata = nullptr, *wdata = nullptr;
+					size_t jstride = 0, wstride = 0;
+					int jtype = 0, wtype = 0;
+					if (node.skin >= 0) {
+						auto jit = prim.attributes.find("JOINTS_0"), wit = prim.attributes.find("WEIGHTS_0");
+						if (jit == prim.attributes.end() || wit == prim.attributes.end()) continue;
+						const tinygltf::Accessor &ja = model.accessors[jit->second], &wa = model.accessors[wit->second];
+						const tinygltf::BufferView &jv = model.bufferViews[ja.bufferView], &wv = model.bufferViews[wa.bufferView];
+						jdata = model.buffers[jv.buffer].data.data() + jv.byteOffset + ja.byteOffset;
+						wdata = model.buffers[wv.buffer].data.data() + wv.byteOffset + wa.byteOffset;
+						jstride = ja.ByteStride(jv); wstride = wa.ByteStride(wv);
+						jtype = ja.componentType; wtype = wa.componentType;
+					}
+
+					// Every vertex of the primitive, moved to where the skeleton puts it
+					std::vector<glm::vec3> posed(pa.count);
+					for (size_t i = 0; i < pa.count; ++i) {
+						const float *f = reinterpret_cast<const float *>(pdata + i * pstride);
+						glm::vec4 p(f[0], f[1], f[2], 1.0f);
+						if (node.skin >= 0) {
+							int j[4]; float w[4];
+							for (int k = 0; k < 4; ++k) {
+								if (jtype == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) j[k] = jdata[i * jstride + k];
+								else j[k] = reinterpret_cast<const unsigned short *>(jdata + i * jstride)[k];
+								if (wtype == TINYGLTF_COMPONENT_TYPE_FLOAT) w[k] = reinterpret_cast<const float *>(wdata + i * wstride)[k];
+								else if (wtype == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) w[k] = wdata[i * wstride + k] / 255.0f;
+								else w[k] = reinterpret_cast<const unsigned short *>(wdata + i * wstride)[k] / 65535.0f;
+							}
+							glm::mat4 skin(0.0f);
+							for (int k = 0; k < 4; ++k)
+								if (w[k] > 0.0f && j[k] < (int)joints.size()) skin += w[k] * joints[j[k]];
+							posed[i] = glm::vec3(skin * p);
+						} else {
+							posed[i] = glm::vec3(nodeGlobalTransforms[nodeIndex] * p);
+						}
+					}
+
+					const tinygltf::Accessor &ia = model.accessors[prim.indices];
+					const tinygltf::BufferView &iv = model.bufferViews[ia.bufferView];
+					const unsigned char *idata = model.buffers[iv.buffer].data.data() + iv.byteOffset + ia.byteOffset;
+					size_t istride = ia.ByteStride(iv);
+					auto index = [&](size_t i) -> size_t {
+						const unsigned char *q = idata + i * istride;
+						if (ia.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) return *q;
+						if (ia.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) return *reinterpret_cast<const unsigned short *>(q);
+						return *reinterpret_cast<const unsigned int *>(q);
+					};
+					for (size_t i = 0; i + 2 < ia.count; i += 3) {
+						size_t a = index(i), b = index(i + 1), c = index(i + 2);
+						if (a >= posed.size() || b >= posed.size() || c >= posed.size()) continue;
+						if (glm::length(glm::cross(posed[b] - posed[a], posed[c] - posed[a])) < 1e-9f) continue;
+						mesh->prims.push_back(RTPrim::triangle(posed[a], posed[b], posed[c], glm::vec3(0.5f)));
+					}
+				}
+			}
+			for (int child : node.children) visit(child);
+		};
+		const tinygltf::Scene &scene = model.scenes[model.defaultScene];
+		for (int root : scene.nodes) visit(root);
+		mesh->finish();
+		return mesh;
 	}
 
 	int lastAnimationShown = -1;
@@ -3173,6 +3620,165 @@ struct MyBot {
 	}
 };
 
+// ---------------------------------------------------------------------------
+// What the stag does: eat for a while, walk a few steps, eat again. A small state machine.
+// Each state plays its own clip from the start (clipTime restarts at 0), and lasts a whole number of loops of
+// that clip, so a state always ends where its clip loops and the next one starts from its first frame.
+// The walk clip plays in place, so the stag is moved here, along the direction it faces.
+// ---------------------------------------------------------------------------
+static const int   kStagEatClip = 3;				// animation numbers in stag.gltf (printed when the program starts)
+static const int   kStagWalkClip = 12;
+static const float kStagEatMinSeconds = 5.0f;		// it eats at least this long, rounded up to whole loops of the clip
+static const int   kStagEatExtraLoops = 2;			// plus 0 to this many more loops
+static const int   kStagWalkLoopsMin = 2;			// it walks for this many walk cycles ("a few steps")
+static const int   kStagWalkLoopsMax = 4;
+static const float kStagWalkSpeed = 45.0f;			// world units per second. Tune until the hooves do not slide on the ground
+static const float kStagTurnRate = 1.2f;			// radians per second
+static const float kStagWanderRadius = 130.0f;		// beyond this distance from the clearing's centre it turns back
+static const float kStagForwardYaw = 0.0f;			// added to the heading if the model walks sideways or backwards (try 1.5708 or 3.1416)
+static const float kStagScale = 35.0f;				// the stag is about 4.2 units tall in the file, so this makes it about 150
+
+struct StagBehaviour {
+	enum State { EATING, WALKING };
+	State state = EATING;
+	float clipTime = 0.0f;			// seconds into the current clip
+	float stateDuration = 0.0f;		// seconds the current state lasts
+	glm::vec2 position = glm::vec2(0.0f);
+	glm::vec2 home = glm::vec2(0.0f);			// the middle of its clearing: it wanders around this point
+	float yaw = glm::radians(60.0f);			// the direction it faces now
+	float targetYaw = glm::radians(60.0f);		// the direction it is turning towards
+	std::mt19937 rng{ 2026u };					// seeded from its cell: the same stag does the same thing every run
+
+	void init(const StagSpawn &spawn) {
+		position = home = spawn.position;
+		yaw = targetYaw = spawn.yaw;
+		std::seed_seq seq{ (uint32_t)spawn.cx, (uint32_t)spawn.cz, worldSeed, 7919u };
+		rng.seed(seq);
+	}
+
+	int clip() const { return state == EATING ? kStagEatClip : kStagWalkClip; }
+
+	void begin(State s, const MyBot &bot) {
+		state = s;
+		clipTime = 0.0f;
+		if (state == EATING) {
+			float loop = bot.clipDuration(kStagEatClip);
+			int loops = (int)std::ceil(kStagEatMinSeconds / loop) + (int)(rand01(rng) * (kStagEatExtraLoops + 1));
+			stateDuration = loops * loop;
+		} else {
+			float loop = bot.clipDuration(kStagWalkClip);
+			int loops = kStagWalkLoopsMin + (int)(rand01(rng) * (kStagWalkLoopsMax - kStagWalkLoopsMin + 1));
+			stateDuration = loops * loop;
+			targetYaw = yaw + randRange(rng, -1.0f, 1.0f);		// a new heading, up to about 60 degrees either side
+		}
+	}
+
+	void update(float dt, const MyBot &bot) {
+		if (stateDuration <= 0.0f) {						// first frame: it starts by eating, part way through a loop
+			begin(EATING, bot);							// so that the stags of different cells are not in step
+			clipTime = rand01(rng) * 0.5f * stateDuration;
+		}
+		clipTime += dt;
+
+		if (state == WALKING) {
+			// Too far from the clearing's centre: head back (the clearing has no trees or water in it)
+			glm::vec2 toCentre = home - position;
+			if (glm::length(toCentre) > kStagWanderRadius) targetYaw = atan2(toCentre.x, toCentre.y);
+
+			// Turn towards the target by the shortest way round, at a limited speed
+			float diff = atan2(sin(targetYaw - yaw), cos(targetYaw - yaw));
+			float step = kStagTurnRate * dt;
+			yaw += glm::clamp(diff, -step, step);
+
+			float heading = yaw + kStagForwardYaw;
+			position += kStagWalkSpeed * dt * glm::vec2(sin(heading), cos(heading));
+		}
+
+		if (clipTime >= stateDuration) begin(state == EATING ? WALKING : EATING, bot);
+	}
+
+	glm::mat4 matrix() const {
+		glm::mat4 m = glm::translate(glm::mat4(1.0f), glm::vec3(position.x, 0.0f, position.y));
+		m = glm::rotate(m, yaw, glm::vec3(0.0f, 1.0f, 0.0f));
+		return glm::scale(m, glm::vec3(kStagScale));
+	}
+};
+
+// ===========================================================================
+// The ray tracer itself is in raytracer.h / raytracer.cpp. This part describes the scene to it: stand-in shapes for
+// the trees, rocks, lanterns and stags (the shapes are what keeps it fast: there is no triangle mesh in it).
+// ===========================================================================
+static const glm::vec3 kRTPineColour(0.035f, 0.075f, 0.05f);					// albedo: about the colour of the pine models
+static const glm::vec3 kRTRockColour(0.22f, 0.22f, 0.24f);
+static const glm::vec3 kRTLanternColour(0.10f, 0.08f, 0.06f);
+static const glm::vec3 kRTStagColour(0.30f, 0.20f, 0.12f);
+static const float kRTStagMeshRange = 1000.0f;			// stags closer than this get their real triangles in the ray tracer
+static const int kRTStagMeshMax = 6;					// at most this many (the posing and the BVH take a few milliseconds each)
+
+// ---------------------------------------------------------------------------
+// Building the scene from the generated cells
+// ---------------------------------------------------------------------------
+static std::shared_ptr<const RTScene> buildRTScene(const std::vector<PropInstance> &props, const Model *models)
+{
+	auto t0 = std::chrono::steady_clock::now();
+	auto scene = std::make_shared<RTScene>();
+	for (const PropInstance &p : props) {
+		if (p.type != ASSET_PINE && p.type != ASSET_ROCK && p.type != ASSET_LANTERN) continue;
+		const Model &model = models[p.slot];
+		glm::mat4 m = glm::scale(placementMatrix(p), glm::vec3(model.baseScale));		// the model's own space to the world
+
+		if (p.type == ASSET_LANTERN) {
+			// The glass: a small sphere that glows, so the lantern shows up in the water
+			glm::vec3 pos = glm::vec3(m * glm::vec4(model.lightLocal, 1.0f));
+			RTPrim glass = RTPrim::ellipsoid(pos, glm::vec3(13.0f), 0.0f, glm::vec3(0.0f));
+			glass.refl = EMIT;
+			glass.emission = lanternColour * lanternGlow;
+			scene->prims.push_back(glass);
+			if (model.rtMesh) scene->prims.push_back(RTPrim::instance(model.rtMesh.get(), m, kRTLanternColour, 0.0f));		// the pole and the arm
+			continue;
+		}
+
+		if (model.rtMesh && !model.rtMesh->prims.empty()) {
+			// The real triangles: an instance of the model's mesh. Wet rocks are a weak mirror, so reflected rays can recurse.
+			bool pine = (p.type == ASSET_PINE);
+			scene->prims.push_back(RTPrim::instance(model.rtMesh.get(), m, pine ? kRTPineColour : kRTRockColour, pine ? 0.0f : 0.25f));
+			continue;
+		}
+
+		// No triangles (the mesh could not be read): the old stand-in shapes, from the model's box
+		float s = sin(p.yaw), c = cos(p.yaw);
+		glm::vec3 lo = modelBoundsMin[p.slot] * p.scale, hi = modelBoundsMax[p.slot] * p.scale;
+		glm::vec3 centreLocal = 0.5f * (lo + hi);
+		glm::vec3 half = 0.5f * (hi - lo);
+		glm::vec3 centre = p.position + rtRotY(centreLocal, s, c);
+		if (p.type == ASSET_PINE) {
+			float H = hi.y - lo.y;
+			float baseY = p.position.y + lo.y;
+			float R = std::max(half.x, half.z) * 0.8f;
+			scene->prims.push_back(RTPrim::cone(glm::vec3(centre.x, baseY + 0.12f * H, centre.z), 0.88f * H, R, kRTPineColour));
+			scene->prims.push_back(RTPrim::cone(glm::vec3(centre.x, baseY, centre.z), 0.6f * H, 0.05f * R, kRTPineColour));
+		} else {
+			RTPrim rock = RTPrim::ellipsoid(glm::vec3(centre.x, p.position.y + centreLocal.y, centre.z), half, p.yaw, kRTRockColour);
+			rock.reflectivity = 0.25f;
+			scene->prims.push_back(rock);
+		}
+	}
+	scene->finish();
+	std::cout << "Ray tracer scene: " << scene->prims.size() << " instances and shapes, built in "
+			  << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() << " ms" << std::endl;
+	return scene;
+}
+
+// The stag is a body and a head with a neck, in its own units (it is scaled by kStagScale and turned by its yaw)
+static void addStagPrims(const StagBehaviour &b, std::vector<RTPrim> &out) {
+	glm::vec3 base(b.position.x, 0.0f, b.position.y);
+	float s = sin(b.yaw), c = cos(b.yaw);
+	out.push_back(RTPrim::ellipsoid(base + rtRotY(glm::vec3(0.0f, 62.0f, 0.0f), s, c), glm::vec3(24.0f, 32.0f, 50.0f), b.yaw, kRTStagColour));
+	out.push_back(RTPrim::ellipsoid(base + rtRotY(glm::vec3(0.0f, 105.0f, 45.0f), s, c), glm::vec3(14.0f, 32.0f, 14.0f), b.yaw, kRTStagColour));
+	// the legs: two thin ellipsoids, enough to cast a believable shadow
+	out.push_back(RTPrim::ellipsoid(base + rtRotY(glm::vec3(0.0f, 25.0f, 0.0f), s, c), glm::vec3(20.0f, 26.0f, 42.0f), b.yaw, kRTStagColour));
+}
+
 static void updateCameraPosition()
 {
 	eye_center.x = lookat.x + viewDistance *
@@ -3253,29 +3859,87 @@ int main(void)
 	SSAO ssao;
 	ssao.initialize();
 
-	// Assets: each glTF is loaded once. The second argument is the scale that brings it to its size in the world.
-	Model assets[ASSET_COUNT];
-	assets[ASSET_PINE].initialize("../final_project/model/Pine/Pine_1.gltf", 50.0f);
-	assets[ASSET_LANTERN].initialize("../final_project/model/Lantern/Lantern.gltf", 10.0f);
-	assets[ASSET_ROCK].initialize("../final_project/model/Rock/Rock_Medium_1.gltf", 20.0f);
-	assets[ASSET_MUSHROOM].initialize("../final_project/model/Foliage/Mushroom_Common.gltf", 80.0f);
-	assets[ASSET_GRASS].initialize("../final_project/model/Foliage/Grass_Wispy_Tall.gltf", 50.0f);
-	assets[ASSET_CLOVER].initialize("../final_project/model/Foliage/Clover_1.gltf",50.0f);
-
-	// The lantern glows (its glTF emissive texture, brightness lanternGlow) and carries the light
-	assets[ASSET_LANTERN].emissiveStrength = lanternGlow;
-	assets[ASSET_LANTERN].setLightNode("LanternPole_Lantern");
-	std::cout << "Lantern light at (" << assets[ASSET_LANTERN].lightLocal.x << ", " << assets[ASSET_LANTERN].lightLocal.y
-			  << ", " << assets[ASSET_LANTERN].lightLocal.z << ") in the lantern's own units" << std::endl;
-
-	// Measure the assets, so the generator can space them by their real size
-	const char *assetNames[ASSET_COUNT] = { "pine", "lantern", "rock", "clover", "grass", "mushroom" };
-	for (int t = 0; t < ASSET_COUNT; ++t) {
-		glm::vec3 size = assets[t].worldSize();
-		if (size.x > 0.0f && size.z > 0.0f) assetSize[t] = size;
-		std::cout << "Asset size (world units) " << assetNames[t] << ": "
-				  << assetSize[t].x << " x " << assetSize[t].y << " x " << assetSize[t].z << std::endl;
+	// Ray tracer: the sky as pixels (the ponds reflect it), the average colour of the ground, the worker threads,
+	// and the two textures that carry the traced images to the shaders (units 6 and 7)
+	{
+		int w, h, channels;
+		unsigned char *img = stbi_load("../final_project/sky.png", &w, &h, &channels, 3);
+		if (img) {
+			rtSky.pixels.assign(img, img + (size_t)w * h * 3);
+			rtSky.width = w; rtSky.height = h;
+			memcpy(rtSky.cubeVertices, skybox.vertex_buffer_data, sizeof(rtSky.cubeVertices));
+			memcpy(rtSky.cubeUVs, skybox.uv_buffer_data, sizeof(rtSky.cubeUVs));
+			stbi_image_free(img);
+		} else {
+			std::cerr << "Ray tracer: could not load the sky, reflections will use the fog colour" << std::endl;
+		}
+		img = stbi_load("../final_project/ground.png", &w, &h, &channels, 3);
+		if (img) {
+			glm::dvec3 sum(0.0);
+			for (size_t i = 0; i < (size_t)w * h; ++i) sum += glm::dvec3(img[3 * i], img[3 * i + 1], img[3 * i + 2]);
+			rtGroundAlbedo = glm::vec3(sum / (255.0 * w * h));
+			stbi_image_free(img);
+		}
 	}
+	RayTracer rayTracer;
+	{
+		unsigned hardware = std::thread::hardware_concurrency();
+		unsigned threads = std::max(1u, hardware > 2 ? hardware - 1 : 1u);		// leave one core for OpenGL and the window
+		rayTracer.start(threads);
+		std::cout << "Ray tracer: " << threads << " worker thread(s)" << std::endl;
+	}
+	glGenTextures(1, &rtReflectionTex);
+	glGenTextures(1, &rtShadowTex);
+	for (GLuint tex : { rtReflectionTex, rtShadowTex }) {
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	}
+	int rtTextureWidth = 0, rtTextureHeight = 0;			// size of the two textures
+	bool rtJobRunning = false;							// a job was started and its image has not been picked up yet
+	glm::mat4 rtJobViewProj(1.0f);						// the camera of that job
+	glm::vec3 rtJobEye(0.0f);
+	GBufferReadback rtReadback;							// the G-buffer, shrunk and read back for the ray tracer
+	unsigned long rtImages = 0;							// finished images, for the title bar
+	std::shared_ptr<const RTScene> rtScene;				// the static part of the scene, rebuilt with the cells
+
+	// Assets: every model in kModels is loaded once. Models of the same type are variants, the generator picks
+	// one at random for each prop. Their real size is measured, so the generator can space them by it.
+	Model models[kModelCount];
+	const char *typeNames[ASSET_COUNT] = { "pine", "lantern", "rock", "clover", "grass", "fern", "mushroom" };
+	for (int i = 0; i < kModelCount; ++i) {
+		models[i].initialize(kModels[i].file, kModels[i].baseScale);
+		if (!models[i].loaded) {
+			std::cerr << "Skipping " << kModels[i].file << std::endl;
+			continue;
+		}
+		typeSlots[kModels[i].type].push_back(i);
+
+		glm::vec3 size = models[i].worldSize();
+		if (size.x > 0.0f && size.z > 0.0f) modelSize[i] = size;
+		modelBoundsMin[i] = models[i].boundsMin * models[i].baseScale;
+		modelBoundsMax[i] = models[i].boundsMax * models[i].baseScale;
+		std::cout << "Model size (world units) " << typeNames[kModels[i].type] << " " << kModels[i].file << ": "
+				  << modelSize[i].x << " x " << modelSize[i].y << " x " << modelSize[i].z << std::endl;
+
+		// The pines, rocks and the lantern go to the ray tracer as real triangles (the stags are stand-in shapes)
+		if (kModels[i].type == ASSET_PINE || kModels[i].type == ASSET_ROCK || kModels[i].type == ASSET_LANTERN) {
+			models[i].buildRTMesh();
+			std::cout << "Ray tracer triangles " << kModels[i].file << ": " << models[i].rtMesh->prims.size() << std::endl;
+		}
+
+		// The lantern glows (its glTF emissive texture, brightness lanternGlow) and carries the light
+		if (kModels[i].type == ASSET_LANTERN) {
+			models[i].emissiveStrength = lanternGlow;
+			models[i].setLightNode("LanternPole_Lantern");
+			std::cout << "Lantern light at (" << models[i].lightLocal.x << ", " << models[i].lightLocal.y
+					  << ", " << models[i].lightLocal.z << ") in the lantern's own units" << std::endl;
+		}
+	}
+	for (int t = 0; t < ASSET_COUNT; ++t)
+		std::cout << typeSlots[t].size() << " variant(s) of " << typeNames[t] << " loaded" << std::endl;
 
 
 	// The world: generated cell by cell around the camera (see generateCell). The lists are rebuilt when the
@@ -3290,11 +3954,11 @@ int main(void)
 	MyBot stag;
 	stag.initialize("../final_project/model/Stag/stag.gltf");
 
-	// The stag is about 4.2 units tall in the file, so scale it to roughly 150 units
-	glm::mat4 stagMatrix = glm::mat4(1.0f);
-	stagMatrix = glm::translate(stagMatrix, glm::vec3(-150.0f, 0.0f, -250.0f));
-	stagMatrix = glm::rotate(stagMatrix, glm::radians(60.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-	stagMatrix = glm::scale(stagMatrix, glm::vec3(35.0f));
+	// The stags of the loaded cells, and what each one is doing (see StagBehaviour). A stag keeps its state
+	// while its cell stays loaded. One model and skeleton is shared: it is posed again for each stag.
+	std::vector<StagSpawn> worldStags;
+	std::map<std::pair<int, int>, StagBehaviour> stagStates;
+	std::vector<StagBehaviour *> visibleStags;
 
 	// Camera setup
 	eye_center = glm::vec3(0.0f, 150.0f, 800.0f);
@@ -3318,7 +3982,6 @@ int main(void)
 
 	// Time and frame rate tracking (as in lab 4)
 	double lastTime = glfwGetTime();
-	float time = 0.0f;			// Animation time
 	float fTime = 0.0f;			// Time for measuring fps
 	unsigned long frames = 0;
 
@@ -3329,16 +3992,27 @@ int main(void)
 		float deltaTime = float(currentTime - lastTime);
 		lastTime = currentTime;
 
-		if (playAnimation) {
-			time += deltaTime * playbackSpeed;
-			stag.update(time);
-		}
-
 		// Infinite scene: generate the cells around the camera when it enters a new cell
 		int camCellX = (int)floor(eye_center.x / cellSize);
 		int camCellZ = (int)floor(eye_center.z / cellSize);
 		if (!cellsLoaded || camCellX != loadedCellX || camCellZ != loadedCellZ) {
-			loadCells(camCellX, camCellZ, worldProps, worldPonds);
+			loadCells(camCellX, camCellZ, worldProps, worldPonds, worldStags);
+
+			// Keep the state of the stags that are still loaded, start the new ones, forget the ones that are gone
+			std::map<std::pair<int, int>, StagBehaviour> kept;
+			for (const StagSpawn &sp : worldStags) {
+				std::pair<int, int> key(sp.cx, sp.cz);
+				auto found = stagStates.find(key);
+				if (found != stagStates.end()) {
+					kept[key] = found->second;
+				} else {
+					StagBehaviour b;
+					b.init(sp);
+					kept[key] = b;
+				}
+			}
+			stagStates.swap(kept);
+			rtScene = buildRTScene(worldProps, models);
 			loadedCellX = camCellX;
 			loadedCellZ = camCellZ;
 			cellsLoaded = true;
@@ -3362,14 +4036,67 @@ int main(void)
 		glm::mat4 lightProjection = glm::ortho(-shadowExtent, shadowExtent, -shadowExtent, shadowExtent, depthNear, depthFar);
 		glm::mat4 lightVP = lightProjection * lightView;
 
-		buildDrawLists(worldProps, eye_center, getCameraDirection(), lightView, visibleProps, shadowCasters);
-		gatherLanternLights(worldProps, assets[ASSET_LANTERN], eye_center);
+		float cullDistance = fogEnabled ? fogEnd + kFogCullMargin : 1.0e9f;
+		buildDrawLists(worldProps, eye_center, getCameraDirection(), lightView, cullDistance, visibleProps, shadowCasters);
+		gatherLanternLights(worldProps, models, eye_center);
+
+		// Move every loaded stag, and keep the ones that are close enough to be seen
+		visibleStags.clear();
+		for (auto &entry : stagStates) {
+			StagBehaviour &b = entry.second;
+			if (playAnimation) b.update(deltaTime * playbackSpeed, stag);
+			if (glm::distance(b.position, glm::vec2(eye_center.x, eye_center.z)) < cullDistance) visibleStags.push_back(&b);
+		}
+		// Draw them: pose the skeleton for each stag, then draw it (the pass is the same as for the other models)
+		auto drawStags = [&](int pass) {
+			for (StagBehaviour *b : visibleStags) {
+				stag.update(b->clip(), b->clipTime);
+				stag.render(vp, lightVP, b->matrix(), pass, shadow.depthTextureID, moonDirection);
+			}
+		};
+
+		// Ray tracing. The worker threads trace one image at a time in the background. When it is finished it goes
+		// to the GPU (two small textures). The next one is started after the G-buffer pass below. OpenGL never waits
+		// for the tracing.
+		int rtFbW, rtFbH;
+		glfwGetFramebufferSize(window, &rtFbW, &rtFbH);
+		if (!rayTraceEnabled) {
+			rtLayerValid = false;
+			if (rayTracer.idle()) rtJobRunning = false;
+		} else if (rtJobRunning && rayTracer.idle()) {
+			// A finished image: it goes to the GPU, and the shaders use it from now on
+			int w = rayTracer.frame.width, h = rayTracer.frame.height;
+			if (w != rtTextureWidth || h != rtTextureHeight) {
+				glBindTexture(GL_TEXTURE_2D, rtReflectionTex);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
+				glBindTexture(GL_TEXTURE_2D, rtShadowTex);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
+				rtTextureWidth = w; rtTextureHeight = h;
+			}
+			glBindTexture(GL_TEXTURE_2D, rtReflectionTex);
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_FLOAT, rayTracer.reflection.data());
+			glBindTexture(GL_TEXTURE_2D, rtShadowTex);
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_FLOAT, rayTracer.shadow.data());
+			rtLayerViewProj = rtJobViewProj;
+			rtLayerEye = rtJobEye;
+			rtLayerValid = true;
+			rtJobRunning = false;
+			++rtImages;
+			rtWaterPixels = rtGroundPixels = 0;
+			for (size_t i = 0; i < rayTracer.reflection.size(); i += 4) rtWaterPixels += rayTracer.reflection[i + 3] > 0.5f;
+			for (size_t i = 0; i < rayTracer.shadow.size(); i += 4) rtGroundPixels += rayTracer.shadow[i + 1] > 0.5f;
+		}
+		glActiveTexture(GL_TEXTURE6);
+		glBindTexture(GL_TEXTURE_2D, rtReflectionTex);
+		glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D, rtShadowTex);
+		glActiveTexture(GL_TEXTURE0);
 
 		// Pass 1: render shadow casters from the light's point of view
 		shadow.begin();
-		stag.render(vp, lightVP, stagMatrix, 1, shadow.depthTextureID, moonDirection);
+		drawStags(1);
 
-		drawProps(assets, shadowCasters, vp, lightVP, 1, shadow.depthTextureID, moonDirection);
+		drawProps(models, shadowCasters, vp, lightVP, 1, shadow.depthTextureID, moonDirection);
 
 		int fbWidth, fbHeight;
 		glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
@@ -3379,13 +4106,65 @@ int main(void)
 		// Ambient occlusion: draw the position and normal of everything the camera sees into the G-buffer,
 		// then work out and blur the occlusion. The lit pass below reads the result (texture unit 5).
 		ssao.ensure(fbWidth, fbHeight);
-		if (ssaoEnabled) {
+		bool startRayTraceJob = rayTraceEnabled && rtScene && rtFbW > 0 && rtFbH > 0 && !rtJobRunning && rayTracer.idle();
+		if (ssaoEnabled || startRayTraceJob) {
+			// The G-buffer is needed by the SSAO and by the ray tracer (which reads it back below)
 			ground.position = glm::vec3(floor(eye_center.x), 0.0f, floor(eye_center.z));
 			ssao.beginGeometry();
 			ground.renderGeometry(vp);
-			stag.render(vp, lightVP, stagMatrix, 3, shadow.depthTextureID, moonDirection);
-			drawProps(assets, visibleProps, vp, lightVP, 3, shadow.depthTextureID, moonDirection);
-			ssao.end(projectionMatrix);
+			pond.renderGeometry(vp, viewMatrix, worldPonds);
+			drawStags(3);
+			drawProps(models, visibleProps, vp, lightVP, 3, shadow.depthTextureID, moonDirection);
+
+			if (startRayTraceJob) {
+				// Start the next ray traced image with the camera as it is now
+				RTFrame job;
+				job.scene = rtScene;
+				// The stags: real triangles in their current pose for the ones near the camera (skinned on the CPU),
+				// the three ellipsoids for the ones further away, which are mostly fog anyway
+				int stagMeshes = 0;
+				for (StagBehaviour *b : visibleStags) {
+					glm::vec2 d = b->position - glm::vec2(eye_center.x, eye_center.z);
+					if (glm::dot(d, d) < kRTStagMeshRange * kRTStagMeshRange && stagMeshes < kRTStagMeshMax) {
+						stag.update(b->clip(), b->clipTime);
+						std::shared_ptr<RTMesh> mesh = stag.buildPosedRTMesh();
+						static bool told = false;
+						if (!told) { told = true; std::cout << "Ray tracer stag triangles: " << mesh->prims.size() << std::endl; }
+						if (!mesh->prims.empty()) {
+							job.dynamicPrims.push_back(RTPrim::instance(mesh.get(), b->matrix(), kRTStagColour, 0.0f));
+							job.dynamicMeshes.push_back(std::move(mesh));
+							++stagMeshes;
+							continue;
+						}
+					}
+					addStagPrims(*b, job.dynamicPrims);
+				}
+				job.width = (rtFbW + rayTraceDownscale - 1) / rayTraceDownscale;
+				job.height = (rtFbH + rayTraceDownscale - 1) / rayTraceDownscale;
+				rtReadback.ensure(job.width, job.height);
+				rtReadback.read(ssao.gFBO, fbWidth, fbHeight, job.gPosition, job.gNormal);
+				job.invView = glm::inverse(viewMatrix);
+				job.eye = eye_center;
+				job.lightDir = moonDirection;
+				job.lightIntensity = lightIntensity;
+				job.lanterns = lanternLights;
+				job.lanternColour = lanternColour * lanternIntensity;
+				job.lanternSoftness = lanternSoftness;
+				job.lanternRange = lanternRange;
+				job.fogColor = fogColor;
+				job.fogStart = fogEnabled ? fogEnd * fogStartRatio : 0.0f;
+				job.fogEnd = fogEnabled ? fogEnd : 1.0e9f;
+				job.mistAmount = fogEnabled ? mistAmount : 0.0f;
+				job.mistFalloff = mistFalloff;
+				job.maxDistance = fogEnabled ? fogEnd + kFogCullMargin : 4000.0f;
+				rtJobViewProj = vp;
+				rtJobEye = eye_center;
+				rtJobRunning = true;
+				rayTracer.startJob(std::move(job));
+			}
+
+			if (ssaoEnabled) ssao.end(projectionMatrix);
+			else glBindFramebuffer(GL_FRAMEBUFFER, 0);
 		}
 		ssao.bindResult();
 
@@ -3401,8 +4180,8 @@ int main(void)
 
 		ground.render(vp, lightVP, shadow.depthTextureID, moonDirection);
 		pond.render(vp, worldPonds, moonDirection, (float)glfwGetTime());
-		stag.render(vp, lightVP, stagMatrix, 2, shadow.depthTextureID, moonDirection);
-		drawProps(assets, visibleProps, vp, lightVP, 2, shadow.depthTextureID, moonDirection);
+		drawStags(2);
+		drawProps(models, visibleProps, vp, lightVP, 2, shadow.depthTextureID, moonDirection);
 
 		// Pass 3: blur the bright parts and draw scene + glow to the window
 		bloom.end();
@@ -3412,6 +4191,7 @@ int main(void)
 		fTime += deltaTime;
 		if (fTime > 2.0f) {
 			float fps = frames / fTime;
+			float rtFps = rtImages / fTime;
 			frames = 0;
 			fTime = 0;
 
@@ -3419,6 +4199,13 @@ int main(void)
 			stream << std::fixed << std::setprecision(2) << "Final Project | Frames per second (FPS): " << fps
 				   << " | Bloom: " << (bloomEnabled ? "on" : "off")
 				   << " | SSAO: " << (ssaoEnabled ? "on" : "off");
+			if (rayTraceEnabled)
+				stream << " | Ray tracing: " << std::setprecision(1) << rtFps << " images/s, "
+					   << rayTracer.frame.width << "x" << rayTracer.frame.height
+					   << " | water px: " << rtWaterPixels << ", ground px: " << rtGroundPixels;
+			else
+				stream << " | Ray tracing: off";
+			rtImages = 0;
 			glfwSetWindowTitle(window, stream.str().c_str());
 		}
 
@@ -3435,8 +4222,8 @@ int main(void)
 	//}
 
 	stag.cleanup();
-	for (int i = 0; i < ASSET_COUNT; ++i) {
-		assets[i].cleanup();
+	for (int i = 0; i < kModelCount; ++i) {
+		models[i].cleanup();
 	}
 	shadow.cleanup();
 	bloom.cleanup();
@@ -3444,6 +4231,9 @@ int main(void)
 	ground.cleanup();
 	pond.cleanup();
 	skybox.cleanup();
+	rtReadback.cleanup();
+	glDeleteTextures(1, &rtReflectionTex);
+	glDeleteTextures(1, &rtShadowTex);
 
 	// Close OpenGL window and terminate GLFW
 	glfwTerminate();
@@ -3528,9 +4318,6 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action, int mod
 	if (key == GLFW_KEY_SPACE && action == GLFW_PRESS)
 		playAnimation = !playAnimation;
 
-	if (key == GLFW_KEY_N && action == GLFW_PRESS)
-		animationIndex++;
-
 	// Fog controls: F toggles, [ and ] change how far you can see
 	if (key == GLFW_KEY_F && action == GLFW_PRESS)
 		fogEnabled = !fogEnabled;
@@ -3544,6 +4331,19 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action, int mod
 	// Ambient occlusion: O toggles
 	if (key == GLFW_KEY_O && action == GLFW_PRESS)
 		ssaoEnabled = !ssaoEnabled;
+
+	// Ray tracing: T toggles (compare the frame rate), U changes the resolution of the ray traced image (1/2, 1/4, 1/8)
+	if (key == GLFW_KEY_T && action == GLFW_PRESS)
+		rayTraceEnabled = !rayTraceEnabled;
+
+	if (key == GLFW_KEY_K && action == GLFW_PRESS)
+		rtShadowOnly = !rtShadowOnly;
+
+	if (key == GLFW_KEY_V && action == GLFW_PRESS)
+		rtDebugView = !rtDebugView;
+
+	if (key == GLFW_KEY_U && action == GLFW_PRESS)
+		rayTraceDownscale = (rayTraceDownscale == 2) ? 4 : (rayTraceDownscale == 4) ? 8 : 2;
 
 	// Bloom controls: B toggles (compare the frame rate), , and . change the glow, - and = change the exposure
 	if (key == GLFW_KEY_B && action == GLFW_PRESS)
