@@ -2148,6 +2148,13 @@ struct PropInstance {
 	float scale;			// uniform multiplier on the model's baseScale
 };
 
+// A stag that a cell asks for. What it does (eat, walk) is decided by StagBehaviour, further down.
+struct StagSpawn {
+	int cx, cz;				// the cell it belongs to
+	glm::vec2 position;		// the middle of its clearing
+	float yaw;
+};
+
 static glm::mat4 placementMatrix(const PropInstance &p) {
 	glm::mat4 m = glm::translate(glm::mat4(1.0f), p.position);
 	m = glm::rotate(m, p.yaw, glm::vec3(0.0f, 1.0f, 0.0f));
@@ -2212,9 +2219,12 @@ static const float clearingScale = 1100.0f;		// world units: roughly the size of
 static const float clearingLow = 0.38f;			// the noise value below which it is completely open
 static const float clearingHigh = 0.56f;		// ... and above which it is full forest. Raise both for more open ground
 
-// The stag stands in a clearing, so nothing is generated on top of it
-static const glm::vec2 kStagClearingCentre(-150.0f, -250.0f);
+// Stags. Some cells have a stag, standing in a clearing of its own: nothing else is generated inside it.
+// The cell in front of the start camera always has one (at kStagStartPosition), so there is one to see at the start.
+static const float stagChance = 0.25f;			// chance that a cell has a stag. Some fail (no room next to a pond), so it is about one in every 7 cells
 static const float kStagClearingRadius = 220.0f;
+static const int kStagStartCellX = -1, kStagStartCellZ = -1;
+static const glm::vec2 kStagStartPosition(-300.0f, -300.0f);
 
 // Small props are not drawn beyond the distance where the fog hides them completely (fogEnd plus this margin,
 // see buildDrawLists), so they never pop in or out of view. Pines and lanterns are always drawn, they are big
@@ -2278,7 +2288,7 @@ static glm::vec2 randPointInCell(std::mt19937 &rng, const glm::vec2 &cellMin, fl
 
 // Generate one cell. Everything stays inside the cell, so cells do not depend on each other.
 // Placement is "dart throwing": pick a random spot and keep it only if it has enough room.
-static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::vector<PondInstance> &ponds)
+static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::vector<PondInstance> &ponds, std::vector<StagSpawn> &stags)
 {
 	std::seed_seq seed{ (uint32_t)cx, (uint32_t)cz, worldSeed };
 	std::mt19937 rng(seed);
@@ -2287,8 +2297,12 @@ static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::
 	const glm::vec2 cellCentre = cellMin + glm::vec2(0.5f * cellSize);
 	const float twoPi = glm::two_pi<float>();
 
+	// The stag of this cell, if it has one. The start cell has it fixed, the others get it after their pond (below).
+	bool hasStag = (cx == kStagStartCellX && cz == kStagStartCellZ);
+	glm::vec2 stagCentre = kStagStartPosition;
+	float stagYaw = glm::radians(60.0f);
 	auto inClearing = [&](const glm::vec2 &p, float pad) {
-		return glm::distance(p, kStagClearingCentre) < kStagClearingRadius + pad;
+		return hasStag && glm::distance(p, stagCentre) < kStagClearingRadius + pad;
 	};
 	auto insideCell = [&](const glm::vec2 &p, float margin) {
 		return p.x >= cellMin.x + margin && p.x <= cellMin.x + cellSize - margin &&
@@ -2314,6 +2328,19 @@ static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::
 			ponds.push_back({ glm::vec3(pondCentre.x, pondY, pondCentre.y), pondRadius, phase });
 		}
 	}
+
+	// A stag in some cells: its clearing has to fit inside the cell and stay out of the pond
+	if (!hasStag && rand01(rng) < stagChance) {
+		for (int i = 0; i < 20; ++i) {
+			glm::vec2 p = randPointInCell(rng, cellMin, kStagClearingRadius + 10.0f);
+			if (hasPond && glm::distance(p, pondCentre) < pondRadius * 1.25f + kStagClearingRadius) continue;
+			hasStag = true;
+			stagCentre = p;
+			stagYaw = randRange(rng, 0.0f, twoPi);
+			break;
+		}
+	}
+	if (hasStag) stags.push_back({ cx, cz, stagCentre, stagYaw });
 
 	// What has been placed in this cell so far, for the spacing rule
 	struct Placed { glm::vec2 p; int type; float crown; float block; bool inPatch; };
@@ -2445,13 +2472,14 @@ static void generateCell(int cx, int cz, std::vector<PropInstance> &props, std::
 }
 
 // Generate all cells within cellRadius of the camera's cell
-static void loadCells(int camCellX, int camCellZ, std::vector<PropInstance> &props, std::vector<PondInstance> &ponds)
+static void loadCells(int camCellX, int camCellZ, std::vector<PropInstance> &props, std::vector<PondInstance> &ponds, std::vector<StagSpawn> &stags)
 {
 	props.clear();
 	ponds.clear();
+	stags.clear();
 	for (int dz = -cellRadius; dz <= cellRadius; ++dz) {
 		for (int dx = -cellRadius; dx <= cellRadius; ++dx) {
-			generateCell(camCellX + dx, camCellZ + dz, props, ponds);
+			generateCell(camCellX + dx, camCellZ + dz, props, ponds, stags);
 		}
 	}
 }
@@ -3304,10 +3332,18 @@ struct StagBehaviour {
 	State state = EATING;
 	float clipTime = 0.0f;			// seconds into the current clip
 	float stateDuration = 0.0f;		// seconds the current state lasts
-	glm::vec2 position = kStagClearingCentre;
+	glm::vec2 position = glm::vec2(0.0f);
+	glm::vec2 home = glm::vec2(0.0f);			// the middle of its clearing: it wanders around this point
 	float yaw = glm::radians(60.0f);			// the direction it faces now
 	float targetYaw = glm::radians(60.0f);		// the direction it is turning towards
-	std::mt19937 rng{ 2026u };					// fixed seed: the stag does the same thing every run
+	std::mt19937 rng{ 2026u };					// seeded from its cell: the same stag does the same thing every run
+
+	void init(const StagSpawn &spawn) {
+		position = home = spawn.position;
+		yaw = targetYaw = spawn.yaw;
+		std::seed_seq seq{ (uint32_t)spawn.cx, (uint32_t)spawn.cz, worldSeed, 7919u };
+		rng.seed(seq);
+	}
 
 	int clip() const { return state == EATING ? kStagEatClip : kStagWalkClip; }
 
@@ -3327,12 +3363,15 @@ struct StagBehaviour {
 	}
 
 	void update(float dt, const MyBot &bot) {
-		if (stateDuration <= 0.0f) begin(EATING, bot);		// first frame: it starts by eating
+		if (stateDuration <= 0.0f) {						// first frame: it starts by eating, part way through a loop
+			begin(EATING, bot);							// so that the stags of different cells are not in step
+			clipTime = rand01(rng) * 0.5f * stateDuration;
+		}
 		clipTime += dt;
 
 		if (state == WALKING) {
 			// Too far from the clearing's centre: head back (the clearing has no trees or water in it)
-			glm::vec2 toCentre = kStagClearingCentre - position;
+			glm::vec2 toCentre = home - position;
 			if (glm::length(toCentre) > kStagWanderRadius) targetYaw = atan2(toCentre.x, toCentre.y);
 
 			// Turn towards the target by the shortest way round, at a limited speed
@@ -3475,9 +3514,11 @@ int main(void)
 	MyBot stag;
 	stag.initialize("../final_project/model/Stag/stag.gltf");
 
-	// Where the stag is and what it is doing: moved every frame (see StagBehaviour)
-	StagBehaviour stagBehaviour;
-	glm::mat4 stagMatrix = stagBehaviour.matrix();
+	// The stags of the loaded cells, and what each one is doing (see StagBehaviour). A stag keeps its state
+	// while its cell stays loaded. One model and skeleton is shared: it is posed again for each stag.
+	std::vector<StagSpawn> worldStags;
+	std::map<std::pair<int, int>, StagBehaviour> stagStates;
+	std::vector<StagBehaviour *> visibleStags;
 
 	// Camera setup
 	eye_center = glm::vec3(0.0f, 150.0f, 800.0f);
@@ -3511,17 +3552,26 @@ int main(void)
 		float deltaTime = float(currentTime - lastTime);
 		lastTime = currentTime;
 
-		if (playAnimation) {
-			stagBehaviour.update(deltaTime * playbackSpeed, stag);
-		}
-		stag.update(stagBehaviour.clip(), stagBehaviour.clipTime);
-		stagMatrix = stagBehaviour.matrix();
-
 		// Infinite scene: generate the cells around the camera when it enters a new cell
 		int camCellX = (int)floor(eye_center.x / cellSize);
 		int camCellZ = (int)floor(eye_center.z / cellSize);
 		if (!cellsLoaded || camCellX != loadedCellX || camCellZ != loadedCellZ) {
-			loadCells(camCellX, camCellZ, worldProps, worldPonds);
+			loadCells(camCellX, camCellZ, worldProps, worldPonds, worldStags);
+
+			// Keep the state of the stags that are still loaded, start the new ones, forget the ones that are gone
+			std::map<std::pair<int, int>, StagBehaviour> kept;
+			for (const StagSpawn &sp : worldStags) {
+				std::pair<int, int> key(sp.cx, sp.cz);
+				auto found = stagStates.find(key);
+				if (found != stagStates.end()) {
+					kept[key] = found->second;
+				} else {
+					StagBehaviour b;
+					b.init(sp);
+					kept[key] = b;
+				}
+			}
+			stagStates.swap(kept);
 			loadedCellX = camCellX;
 			loadedCellZ = camCellZ;
 			cellsLoaded = true;
@@ -3549,9 +3599,24 @@ int main(void)
 		buildDrawLists(worldProps, eye_center, getCameraDirection(), lightView, cullDistance, visibleProps, shadowCasters);
 		gatherLanternLights(worldProps, models, eye_center);
 
+		// Move every loaded stag, and keep the ones that are close enough to be seen
+		visibleStags.clear();
+		for (auto &entry : stagStates) {
+			StagBehaviour &b = entry.second;
+			if (playAnimation) b.update(deltaTime * playbackSpeed, stag);
+			if (glm::distance(b.position, glm::vec2(eye_center.x, eye_center.z)) < cullDistance) visibleStags.push_back(&b);
+		}
+		// Draw them: pose the skeleton for each stag, then draw it (the pass is the same as for the other models)
+		auto drawStags = [&](int pass) {
+			for (StagBehaviour *b : visibleStags) {
+				stag.update(b->clip(), b->clipTime);
+				stag.render(vp, lightVP, b->matrix(), pass, shadow.depthTextureID, moonDirection);
+			}
+		};
+
 		// Pass 1: render shadow casters from the light's point of view
 		shadow.begin();
-		stag.render(vp, lightVP, stagMatrix, 1, shadow.depthTextureID, moonDirection);
+		drawStags(1);
 
 		drawProps(models, shadowCasters, vp, lightVP, 1, shadow.depthTextureID, moonDirection);
 
@@ -3567,7 +3632,7 @@ int main(void)
 			ground.position = glm::vec3(floor(eye_center.x), 0.0f, floor(eye_center.z));
 			ssao.beginGeometry();
 			ground.renderGeometry(vp);
-			stag.render(vp, lightVP, stagMatrix, 3, shadow.depthTextureID, moonDirection);
+			drawStags(3);
 			drawProps(models, visibleProps, vp, lightVP, 3, shadow.depthTextureID, moonDirection);
 			ssao.end(projectionMatrix);
 		}
@@ -3585,7 +3650,7 @@ int main(void)
 
 		ground.render(vp, lightVP, shadow.depthTextureID, moonDirection);
 		pond.render(vp, worldPonds, moonDirection, (float)glfwGetTime());
-		stag.render(vp, lightVP, stagMatrix, 2, shadow.depthTextureID, moonDirection);
+		drawStags(2);
 		drawProps(models, visibleProps, vp, lightVP, 2, shadow.depthTextureID, moonDirection);
 
 		// Pass 3: blur the bright parts and draw scene + glow to the window
