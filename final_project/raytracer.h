@@ -30,7 +30,7 @@
 struct RTRay { glm::vec3 o, d; };
 
 enum Refl_t { DIFF, EMIT };
-enum RTShape { RT_ELLIPSOID, RT_CONE };
+enum RTShape { RT_ELLIPSOID, RT_CONE, RT_TRIANGLE };
 
 // Rotate a vector about the Y axis (s = sin of the angle, c = cos)
 inline glm::vec3 rtRotY(const glm::vec3 &v, float s, float c) {
@@ -42,16 +42,19 @@ struct RTPrim {
 	Refl_t refl = DIFF;
 	glm::vec3 albedo = glm::vec3(0.5f);
 	glm::vec3 emission = glm::vec3(0.0f);
+	bool shadowOnly = false;								// only blocks shadow rays: reflection rays pass straight through it
 	float reflectivity = 0.0f;								// 0 = diffuse, otherwise how much of a mirror reflection is added (Whitted's rho_refl)
 
 	glm::vec3 centre = glm::vec3(0.0f);		// ellipsoid: its centre. Cone: the middle of its base
 	glm::vec3 radii = glm::vec3(1.0f);		// ellipsoid: the three semi-axes (before the yaw)
 	float sinYaw = 0.0f, cosYaw = 1.0f;		// ellipsoid: rotation about Y
 	float height = 1.0f, k = 0.5f;			// cone: height of the apex above the base, and base radius / height
+	glm::vec3 v0 = glm::vec3(0.0f), e1 = glm::vec3(0.0f), e2 = glm::vec3(0.0f);		// triangle: a corner and the two edges from it
 
 	glm::vec3 boundsMin = glm::vec3(0.0f), boundsMax = glm::vec3(0.0f);
 
 	static RTPrim ellipsoid(const glm::vec3 &centre, const glm::vec3 &radii, float yaw, const glm::vec3 &albedo);
+	static RTPrim triangle(const glm::vec3 &a, const glm::vec3 &b, const glm::vec3 &c, const glm::vec3 &albedo);
 	static RTPrim cone(const glm::vec3 &baseCentre, float height, float baseRadius, const glm::vec3 &albedo);
 
 	float intersect(const RTRay &r) const;				// distance along the ray to the first hit, or 0 for a miss

@@ -151,12 +151,17 @@ static bool rtLayerValid = false;				// a finished ray traced image exists
 static glm::mat4 rtLayerViewProj(1.0f);			// the camera that the image was traced with
 static glm::vec3 rtLayerEye(0.0f);				// ... and where its eye was
 static GLuint rtReflectionTex = 0, rtShadowTex = 0;
+static bool rtShadowOnly = false;				// K: ground shadows come from the ray tracer alone (soft, but the shape of the stand-ins). Off: darker of ray tracer and shadow map
+static bool rtDebugView = false;				// V: show the raw ray traced reflection in the ponds (magenta = no image there)
+static int rtWaterPixels = 0, rtGroundPixels = 0;	// what the last finished image covered, for the title bar
 
 static void setRayTraceLayer(GLuint program) {
 	bool on = rayTraceEnabled && rtLayerValid;
 	glUniform1f(glGetUniformLocation(program, "rtStrength"), on ? 1.0f : 0.0f);
 	glUniformMatrix4fv(glGetUniformLocation(program, "rtViewProj"), 1, GL_FALSE, &rtLayerViewProj[0][0]);
 	glUniform3fv(glGetUniformLocation(program, "rtEye"), 1, &rtLayerEye[0]);
+	glUniform1f(glGetUniformLocation(program, "rtShadowOnly"), rtShadowOnly ? 1.0f : 0.0f);
+	glUniform1f(glGetUniformLocation(program, "rtDebug"), rtDebugView ? 1.0f : 0.0f);
 	glUniform1i(glGetUniformLocation(program, "rtReflection"), 6);
 	glUniform1i(glGetUniformLocation(program, "rtShadow"), 7);
 }
@@ -1283,7 +1288,7 @@ struct Pond {
 	int indexCount = 0;
 
 	GLuint programID;
-	GLuint gProgramID = 0;		// the G-buffer version (pond.vert + pond_gbuffer.frag)
+	GLuint gProgramID = 0;		// the G-buffer version (pond.vert + gbuffer_pond.frag)
 	GLuint vpID, centreID, radiusID, phaseID;
 	GLuint lightDirectionID, lightIntensityID, timeID;
 
@@ -1772,6 +1777,59 @@ void prepareNodeTransforms()
 		if (lo.x <= hi.x) {
 			boundsMin = lo;
 			boundsMax = hi;
+		}
+	}
+
+	// The model's triangles for the ray tracer: 3 vertices per triangle, in the file's units with the node transforms
+	// applied (so they only need the instance's placement and the baseScale). Only for static, non-skinned models.
+	std::vector<glm::vec3> triangleVertices;
+
+	void extractTriangles()
+	{
+		triangleVertices.clear();
+		for (size_t n = 0; n < model.nodes.size(); ++n) {
+			const tinygltf::Node &node = model.nodes[n];
+			if (node.mesh < 0) continue;
+			for (const tinygltf::Primitive &prim : model.meshes[node.mesh].primitives) {
+				if (prim.mode != TINYGLTF_MODE_TRIANGLES && prim.mode != -1) continue;
+				auto it = prim.attributes.find("POSITION");
+				if (it == prim.attributes.end()) continue;
+				const tinygltf::Accessor &pa = model.accessors[it->second];
+				if (pa.componentType != TINYGLTF_COMPONENT_TYPE_FLOAT || pa.type != TINYGLTF_TYPE_VEC3) continue;
+				const tinygltf::BufferView &pv = model.bufferViews[pa.bufferView];
+				const unsigned char *pdata = model.buffers[pv.buffer].data.data() + pv.byteOffset + pa.byteOffset;
+				size_t pstride = pa.ByteStride(pv);
+
+				auto vertex = [&](size_t i) {
+					const float *f = reinterpret_cast<const float *>(pdata + i * pstride);
+					return glm::vec3(nodeGlobalTransforms[n] * glm::vec4(f[0], f[1], f[2], 1.0f));
+				};
+
+				size_t count = pa.count;
+				std::vector<size_t> index;
+				if (prim.indices >= 0) {
+					const tinygltf::Accessor &ia = model.accessors[prim.indices];
+					const tinygltf::BufferView &iv = model.bufferViews[ia.bufferView];
+					const unsigned char *idata = model.buffers[iv.buffer].data.data() + iv.byteOffset + ia.byteOffset;
+					size_t istride = ia.ByteStride(iv);
+					index.resize(ia.count);
+					for (size_t i = 0; i < ia.count; ++i) {
+						const unsigned char *q = idata + i * istride;
+						if (ia.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) index[i] = *q;
+						else if (ia.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) index[i] = *reinterpret_cast<const unsigned short *>(q);
+						else index[i] = *reinterpret_cast<const unsigned int *>(q);
+					}
+				} else {
+					index.resize(count);
+					for (size_t i = 0; i < count; ++i) index[i] = i;
+				}
+				for (size_t i = 0; i + 2 < index.size(); i += 3) {
+					if (index[i] >= count || index[i + 1] >= count || index[i + 2] >= count) continue;
+					triangleVertices.push_back(vertex(index[i]));
+					triangleVertices.push_back(vertex(index[i + 1]));
+					triangleVertices.push_back(vertex(index[i + 2]));
+				}
+			}
 		}
 	}
 
@@ -3521,8 +3579,24 @@ static const glm::vec3 kRTStagColour(0.30f, 0.20f, 0.12f);
 // ---------------------------------------------------------------------------
 // Building the scene from the generated cells
 // ---------------------------------------------------------------------------
+static const glm::vec3 kRTLanternColour(0.10f, 0.08f, 0.06f);
+
+// The model's triangles, placed in the world by the matrix (placement x baseScale), as ray tracer shapes
+static void addTriangles(RTScene &scene, const Model &model, const glm::mat4 &placement, const glm::vec3 &albedo, float reflectivity)
+{
+	const std::vector<glm::vec3> &v = model.triangleVertices;
+	for (size_t i = 0; i + 2 < v.size(); i += 3) {
+		RTPrim t = RTPrim::triangle(glm::vec3(placement * glm::vec4(v[i], 1.0f)),
+									glm::vec3(placement * glm::vec4(v[i + 1], 1.0f)),
+									glm::vec3(placement * glm::vec4(v[i + 2], 1.0f)), albedo);
+		t.reflectivity = reflectivity;
+		scene.prims.push_back(t);
+	}
+}
+
 static std::shared_ptr<const RTScene> buildRTScene(const std::vector<PropInstance> &props, const Model *models)
 {
+	auto t0 = std::chrono::steady_clock::now();
 	auto scene = std::make_shared<RTScene>();
 	for (const PropInstance &p : props) {
 		if (p.type != ASSET_PINE && p.type != ASSET_ROCK && p.type != ASSET_LANTERN) continue;
@@ -3537,6 +3611,7 @@ static std::shared_ptr<const RTScene> buildRTScene(const std::vector<PropInstanc
 			glass.refl = EMIT;
 			glass.emission = lanternColour * lanternGlow;
 			scene->prims.push_back(glass);
+			addTriangles(*scene, lantern, m, kRTLanternColour, 0.0f);			// the pole and the arm
 			continue;
 		}
 
@@ -3550,15 +3625,25 @@ static std::shared_ptr<const RTScene> buildRTScene(const std::vector<PropInstanc
 			// A pine: a cone for the branches (they start a little above the ground) and a thin cone for the trunk
 			float H = hi.y - lo.y;
 			float baseY = p.position.y + lo.y;
-			float R = std::max(half.x, half.z) * 0.9f;
+			float R = std::max(half.x, half.z) * 0.8f;			// a bit narrower than the real canopy, so its shadow stays inside the real one
 			scene->prims.push_back(RTPrim::cone(glm::vec3(centre.x, baseY + 0.12f * H, centre.z), 0.88f * H, R, kRTPineColour));
 			scene->prims.push_back(RTPrim::cone(glm::vec3(centre.x, baseY, centre.z), 0.6f * H, 0.05f * R, kRTPineColour));
 		} else {
 			// A rock: an ellipsoid that fills its box
-			scene->prims.push_back(RTPrim::ellipsoid(glm::vec3(centre.x, p.position.y + centreLocal.y, centre.z), half, p.yaw, kRTRockColour));
+			const Model &rockModel = models[p.slot];
+			if (!rockModel.triangleVertices.empty()) {
+				glm::mat4 rm = glm::scale(placementMatrix(p), glm::vec3(rockModel.baseScale));
+				addTriangles(*scene, rockModel, rm, kRTRockColour, 0.25f);			// wet rocks: a weak mirror, so reflected rays can recurse
+			} else {
+				RTPrim rock = RTPrim::ellipsoid(glm::vec3(centre.x, p.position.y + centreLocal.y, centre.z), half, p.yaw, kRTRockColour);
+				rock.reflectivity = 0.25f;
+				scene->prims.push_back(rock);
+			}
 		}
 	}
 	scene->finish();
+	std::cout << "Ray tracer scene: " << scene->prims.size() << " shapes, built in "
+			  << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() << " ms" << std::endl;
 	return scene;
 }
 
@@ -3717,6 +3802,12 @@ int main(void)
 		std::cout << "Model size (world units) " << typeNames[kModels[i].type] << " " << kModels[i].file << ": "
 				  << modelSize[i].x << " x " << modelSize[i].y << " x " << modelSize[i].z << std::endl;
 
+		// The rocks and the lantern go to the ray tracer as real triangles (the trees and stags are stand-in shapes)
+		if (kModels[i].type == ASSET_ROCK || kModels[i].type == ASSET_LANTERN) {
+			models[i].extractTriangles();
+			std::cout << "Ray tracer triangles " << kModels[i].file << ": " << models[i].triangleVertices.size() / 3 << std::endl;
+		}
+
 		// The lantern glows (its glTF emissive texture, brightness lanternGlow) and carries the light
 		if (kModels[i].type == ASSET_LANTERN) {
 			models[i].emissiveStrength = lanternGlow;
@@ -3869,6 +3960,9 @@ int main(void)
 			rtLayerValid = true;
 			rtJobRunning = false;
 			++rtImages;
+			rtWaterPixels = rtGroundPixels = 0;
+			for (size_t i = 0; i < rayTracer.reflection.size(); i += 4) rtWaterPixels += rayTracer.reflection[i + 3] > 0.5f;
+			for (size_t i = 0; i < rayTracer.shadow.size(); i += 4) rtGroundPixels += rayTracer.shadow[i + 1] > 0.5f;
 		}
 		glActiveTexture(GL_TEXTURE6);
 		glBindTexture(GL_TEXTURE_2D, rtReflectionTex);
@@ -3967,7 +4061,8 @@ int main(void)
 				   << " | SSAO: " << (ssaoEnabled ? "on" : "off");
 			if (rayTraceEnabled)
 				stream << " | Ray tracing: " << std::setprecision(1) << rtFps << " images/s, "
-					   << rayTracer.frame.width << "x" << rayTracer.frame.height;
+					   << rayTracer.frame.width << "x" << rayTracer.frame.height
+					   << " | water px: " << rtWaterPixels << ", ground px: " << rtGroundPixels;
 			else
 				stream << " | Ray tracing: off";
 			rtImages = 0;
@@ -4100,6 +4195,12 @@ void key_callback(GLFWwindow *window, int key, int scancode, int action, int mod
 	// Ray tracing: T toggles (compare the frame rate), U changes the resolution of the ray traced image (1/2, 1/4, 1/8)
 	if (key == GLFW_KEY_T && action == GLFW_PRESS)
 		rayTraceEnabled = !rayTraceEnabled;
+
+	if (key == GLFW_KEY_K && action == GLFW_PRESS)
+		rtShadowOnly = !rtShadowOnly;
+
+	if (key == GLFW_KEY_V && action == GLFW_PRESS)
+		rtDebugView = !rtDebugView;
 
 	if (key == GLFW_KEY_U && action == GLFW_PRESS)
 		rayTraceDownscale = (rayTraceDownscale == 2) ? 4 : (rayTraceDownscale == 4) ? 8 : 2;

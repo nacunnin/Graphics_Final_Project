@@ -8,7 +8,7 @@ RTSky rtSky;
 glm::vec3 rtGroundAlbedo(0.30f, 0.35f, 0.22f);										// replaced by the average colour of ground.png
 
 static const glm::vec3 kRTAmbient(0.09f, 0.105f, 0.16f);							// same as AMBIENT in the shaders
-static const float kMoonAngularRadius = 0.06f;										// the moon as a disc seen from the ground: radius in radians (much bigger than the real moon, so the penumbrae are visible)
+static const float kMoonAngularRadius = 0.035f;										// the moon as a disc seen from the ground: radius in radians (much bigger than the real moon, so the penumbrae are visible)
 static const int kRTShadowGrid = 4;													// 4 x 4 = 16 shadow rays per ground pixel, one in each cell of the disc
 static const int kRTMaxDepth = 3;													// recursion limit for reflected rays (lecture: "recursion clipping")
 static const float kRTMinWeight = 0.02f;											// stop when a ray would contribute less than this to the pixel
@@ -39,9 +39,36 @@ RTPrim RTPrim::cone(const glm::vec3 &baseCentre, float height, float baseRadius,
 	return p;
 }
 
+RTPrim RTPrim::triangle(const glm::vec3 &a, const glm::vec3 &b, const glm::vec3 &c, const glm::vec3 &albedo) {
+	RTPrim p;
+	p.shape = RT_TRIANGLE;
+	p.v0 = a; p.e1 = b - a; p.e2 = c - a;
+	p.albedo = albedo;
+	const glm::vec3 pad(1e-3f);							// a flat triangle has no thickness: give its box some, so the BVH test cannot miss it
+	p.boundsMin = glm::min(a, glm::min(b, c)) - pad;
+	p.boundsMax = glm::max(a, glm::max(b, c)) + pad;
+	return p;
+}
+
 // Distance along the ray to the first hit, or 0 if it misses (like smallpt's Sphere::intersect)
 float RTPrim::intersect(const RTRay &r) const {
 	const float eps = 1e-3f;
+	if (shape == RT_TRIANGLE) {
+		// Moller-Trumbore: solve O + t d = v0 + u e1 + v e2 for (t, u, v). The point is inside the triangle when
+		// u >= 0, v >= 0 and u + v <= 1 (the barycentric coordinates are 1 - u - v, u and v: the lecture's a, b, c).
+		glm::vec3 pvec = glm::cross(r.d, e2);
+		float det = glm::dot(e1, pvec);
+		if (std::fabs(det) < 1e-9f) return 0.0f;				// the ray is parallel to the triangle's plane
+		float inv = 1.0f / det;
+		glm::vec3 tvec = r.o - v0;
+		float u = glm::dot(tvec, pvec) * inv;
+		if (u < 0.0f || u > 1.0f) return 0.0f;
+		glm::vec3 qvec = glm::cross(tvec, e1);
+		float v = glm::dot(r.d, qvec) * inv;
+		if (v < 0.0f || u + v > 1.0f) return 0.0f;
+		float t = glm::dot(e2, qvec) * inv;
+		return (t > eps) ? t : 0.0f;
+	}
 	if (shape == RT_ELLIPSOID) {
 		// Move the ray into the ellipsoid's own space, where it is a unit sphere: smallpt's quadratic
 		glm::vec3 inv = 1.0f / radii;
@@ -78,6 +105,7 @@ float RTPrim::intersect(const RTRay &r) const {
 }
 
 glm::vec3 RTPrim::normalAt(const glm::vec3 &p) const {
+	if (shape == RT_TRIANGLE) return glm::normalize(glm::cross(e1, e2));
 	if (shape == RT_ELLIPSOID) {
 		glm::vec3 inv = 1.0f / radii;
 		glm::vec3 q = rtRotY(p - centre, -sinYaw, cosYaw) * inv * inv;		// gradient of the ellipsoid's equation
@@ -147,6 +175,7 @@ bool BVH::intersect(const std::vector<RTPrim> &prims, const RTRay &r, float &bes
 		if (n.count > 0) {
 			for (int i = n.first; i < n.first + n.count; ++i) {
 				const RTPrim &p = prims[order[i]];
+				if (p.shadowOnly && !anyHit) continue;
 				float t = p.intersect(r);
 				if (t > 0.0f && t < best) {
 					best = t; hit.t = t; hit.prim = &p; found = true;
@@ -213,6 +242,7 @@ static bool rtIntersect(const RTFrame &f, const RTRay &r, float tMax, RTHit &hit
 	bool found = f.scene->bvh.intersect(f.scene->prims, r, best, hit, anyHit);
 	if (found && anyHit) return true;
 	for (const RTPrim &p : f.dynamicPrims) {
+		if (p.shadowOnly && !anyHit) continue;
 		float t = p.intersect(r);
 		if (t > 0.0f && t < best) {
 			best = t; hit.t = t; hit.prim = &p; found = true;
@@ -321,10 +351,12 @@ static void rtTraceRow(const RTFrame &f, int y, float *reflection, float *shadow
 		const glm::vec4 &g = f.gPosition[i];
 		if (g.w < 0.5f) continue;										// sky: nothing to trace
 
-		uint32_t rng = (uint32_t)(i * 2654435761u + 12345u);			// the same noise pattern every frame: no flicker
-		if (rng == 0) rng = 1;
-
 		glm::vec3 p = glm::vec3(f.invView * glm::vec4(glm::vec3(g), 1.0f));		// the visible point, in the world
+
+		// The random numbers come from the world position (rounded to 4 units), not from the pixel number. The noise
+		// then stays glued to the ground when the camera moves, instead of swimming over the screen.
+		uint32_t rng = (uint32_t)((int)std::floor(p.x * 0.25f) * 73856093) ^ (uint32_t)((int)std::floor(p.z * 0.25f) * 19349663) ^ 0x9E3779B9u;
+		if (rng == 0) rng = 1;
 
 		if (g.w > 1.5f) {
 			// Water. The camera ray is the line from the eye to this point. The water is flat, so its normal is
