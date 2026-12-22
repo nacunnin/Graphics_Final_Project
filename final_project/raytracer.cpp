@@ -9,7 +9,7 @@ glm::vec3 rtGroundAlbedo(0.30f, 0.35f, 0.22f);										// replaced by the avera
 
 static const glm::vec3 kRTAmbient(0.09f, 0.105f, 0.16f);							// same as AMBIENT in the shaders
 static const float kMoonAngularRadius = 0.035f;										// the moon as a disc seen from the ground: radius in radians (much bigger than the real moon, so the penumbrae are visible)
-static const int kRTShadowGrid = 4;													// 4 x 4 = 16 shadow rays per ground pixel, one in each cell of the disc
+static const int kRTShadowGrid = 6;													// 4 x 4 = 16 shadow rays per ground pixel, one in each cell of the disc
 static const int kRTMaxDepth = 3;													// recursion limit for reflected rays (lecture: "recursion clipping")
 static const float kRTMinWeight = 0.02f;											// stop when a ray would contribute less than this to the pixel
 static const int kRTReflectionShadowGrid = 2;										// 2 x 2 for a point seen in a reflection

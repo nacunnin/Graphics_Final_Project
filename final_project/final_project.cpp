@@ -147,6 +147,7 @@ static void setAO(GLuint program) {
 // a water point or a ground point glued to its own reflection / shadow while the camera moves.
 // ---------------------------------------------------------------------------
 static bool rayTraceEnabled = true;				// T toggles
+static const float kRTViewMargin = 1.3f;				// the ray traced image sees 1.3x as far out (in tan of the half angle) as the window, in x and y, so a turning camera still finds its shadows and reflections in it. 1 = no margin. Cost: 1.3 x 1.3 = 1.7x the pixels
 static int rayTraceDownscale = 4;				// the ray traced images are 1/4 of the window size in each direction. U cycles 2, 4, 8
 static bool rtLayerValid = false;				// a finished ray traced image exists
 static glm::mat4 rtLayerViewProj(1.0f);			// the camera that the image was traced with
@@ -1018,21 +1019,29 @@ struct SSAO {
 };
 
 // ---------------------------------------------------------------------------
-// The ray tracer needs to know what the camera sees. That is in the G-buffer (view-space position and normal of every
-// pixel, water flagged with w = 2), but at full window size. This shrinks it on the GPU (a nearest-neighbour blit into
-// a small framebuffer, the size of the ray traced image) and reads that small copy back to the CPU.
+// The ray tracer needs to know what the camera sees: the view-space position and normal of every pixel, with water
+// flagged by w = 2 (the same G-buffer as the SSAO, see gbuffer.frag). It gets its own small G-buffer, the size of the
+// ray traced image, and the scene is drawn into it again with a WIDER field of view than the window has. The extra
+// margin lets the shaders look up a slightly old image after the camera has turned (see kRTViewMargin). The pass is
+// only drawn when a new ray traced image is started (about 10 times a second), and then read back to the CPU.
 // ---------------------------------------------------------------------------
 struct GBufferReadback {
-	GLuint fbo = 0, positionTex = 0, normalTex = 0;
+	GLuint fbo = 0, positionTex = 0, normalTex = 0, depthRB = 0;
 	int width = 0, height = 0;
 
-	void ensure(int w, int h) {
-		if (w == width && h == height) return;
-		if (fbo) {
-			glDeleteFramebuffers(1, &fbo);
+	void destroy() {
+		if (fbo) glDeleteFramebuffers(1, &fbo);
+		if (depthRB) glDeleteRenderbuffers(1, &depthRB);
+		if (positionTex) {
 			GLuint tex[2] = { positionTex, normalTex };
 			glDeleteTextures(2, tex);
 		}
+		fbo = positionTex = normalTex = depthRB = 0;
+	}
+
+	void ensure(int w, int h) {
+		if (w == width && h == height) return;
+		destroy();
 		width = w;
 		height = h;
 		glGenFramebuffers(1, &fbo);
@@ -1041,20 +1050,30 @@ struct GBufferReadback {
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, positionTex, 0);
 		normalTex = SSAO::makeTexture(w, h, GL_RGBA16F, GL_RGBA);
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, normalTex, 0);
+		GLenum attachments[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+		glDrawBuffers(2, attachments);
+		glGenRenderbuffers(1, &depthRB);
+		glBindRenderbuffer(GL_RENDERBUFFER, depthRB);
+		glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+		glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthRB);
 		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
 			std::cerr << "G-buffer readback framebuffer is incomplete." << std::endl;
 		glBindFramebuffer(GL_FRAMEBUFFER, 0);
 	}
 
-	// srcFBO is the SSAO G-buffer (srcW x srcH). Row 0 of the output is the bottom row of the screen.
-	void read(GLuint srcFBO, int srcW, int srcH, std::vector<glm::vec4> &position, std::vector<glm::vec4> &normal) {
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, srcFBO);
-		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
-		for (int a = 0; a < 2; ++a) {
-			glReadBuffer(GL_COLOR_ATTACHMENT0 + a);
-			glDrawBuffer(GL_COLOR_ATTACHMENT0 + a);
-			glBlitFramebuffer(0, 0, srcW, srcH, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-		}
+	// Bind and clear it, like SSAO::beginGeometry. Draw the geometry after this.
+	void beginGeometry() {
+		glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+		glViewport(0, 0, width, height);
+		float farAway[4] = { 0.0f, 0.0f, -100000.0f, 0.0f };		// the sky: w = 0
+		float none[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		glClearBufferfv(GL_COLOR, 0, farAway);
+		glClearBufferfv(GL_COLOR, 1, none);
+		glClear(GL_DEPTH_BUFFER_BIT);
+	}
+
+	// Copy both images to the CPU. Row 0 of the output is the bottom row of the image.
+	void read(std::vector<glm::vec4> &position, std::vector<glm::vec4> &normal) {
 		position.resize((size_t)width * height);
 		normal.resize((size_t)width * height);
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
@@ -1065,13 +1084,7 @@ struct GBufferReadback {
 		glBindFramebuffer(GL_FRAMEBUFFER, 0);
 	}
 
-	void cleanup() {
-		if (fbo) {
-			glDeleteFramebuffers(1, &fbo);
-			GLuint tex[2] = { positionTex, normalTex };
-			glDeleteTextures(2, tex);
-		}
-	}
+	void cleanup() { destroy(); }
 };
 
 // Ground: a flat quad that is lit by the point light and receives shadows (ground.vert / ground.frag)
@@ -4048,10 +4061,10 @@ int main(void)
 			if (glm::distance(b.position, glm::vec2(eye_center.x, eye_center.z)) < cullDistance) visibleStags.push_back(&b);
 		}
 		// Draw them: pose the skeleton for each stag, then draw it (the pass is the same as for the other models)
-		auto drawStags = [&](int pass) {
+		auto drawStags = [&](int pass, const glm::mat4 &viewProj) {
 			for (StagBehaviour *b : visibleStags) {
 				stag.update(b->clip(), b->clipTime);
-				stag.render(vp, lightVP, b->matrix(), pass, shadow.depthTextureID, moonDirection);
+				stag.render(viewProj, lightVP, b->matrix(), pass, shadow.depthTextureID, moonDirection);
 			}
 		};
 
@@ -4094,7 +4107,7 @@ int main(void)
 
 		// Pass 1: render shadow casters from the light's point of view
 		shadow.begin();
-		drawStags(1);
+		drawStags(1, vp);
 
 		drawProps(models, shadowCasters, vp, lightVP, 1, shadow.depthTextureID, moonDirection);
 
@@ -4107,64 +4120,82 @@ int main(void)
 		// then work out and blur the occlusion. The lit pass below reads the result (texture unit 5).
 		ssao.ensure(fbWidth, fbHeight);
 		bool startRayTraceJob = rayTraceEnabled && rtScene && rtFbW > 0 && rtFbH > 0 && !rtJobRunning && rayTracer.idle();
-		if (ssaoEnabled || startRayTraceJob) {
-			// The G-buffer is needed by the SSAO and by the ray tracer (which reads it back below)
+		if (startRayTraceJob) {
+			// The ray tracer's own view of the scene: the same camera, but a wider field of view, drawn at the ray
+			// traced image's resolution. Scaling [0][0] and [1][1] of the projection matrix (1 / tan of the half angle)
+			// by 1 / margin makes tan of the half angle margin times bigger, and the same number of pixels per
+			// unit of tan as the window keeps the detail the same. Only the projection changes. The view matrix is
+			// the same, so the view-space positions it stores are the same ones the window would have.
+			int rtW = (int)std::ceil((float)rtFbW / rayTraceDownscale * kRTViewMargin);
+			int rtH = (int)std::ceil((float)rtFbH / rayTraceDownscale * kRTViewMargin);
+			glm::mat4 rtProjection = projectionMatrix;
+			rtProjection[0][0] /= kRTViewMargin;
+			rtProjection[1][1] /= kRTViewMargin;
+			glm::mat4 rtVP = rtProjection * viewMatrix;
+
+			ground.position = glm::vec3(floor(eye_center.x), 0.0f, floor(eye_center.z));
+			rtReadback.ensure(rtW, rtH);
+			rtReadback.beginGeometry();
+			ground.renderGeometry(rtVP);
+			pond.renderGeometry(rtVP, viewMatrix, worldPonds);
+			drawStags(3, rtVP);
+			drawProps(models, visibleProps, rtVP, lightVP, 3, shadow.depthTextureID, moonDirection);
+
+			// Start the next ray traced image with the camera as it is now
+			RTFrame job;
+			job.scene = rtScene;
+			// The stags: real triangles in their current pose for the ones near the camera (skinned on the CPU),
+			// the three ellipsoids for the ones further away, which are mostly fog anyway
+			int stagMeshes = 0;
+			for (StagBehaviour *b : visibleStags) {
+				glm::vec2 d = b->position - glm::vec2(eye_center.x, eye_center.z);
+				if (glm::dot(d, d) < kRTStagMeshRange * kRTStagMeshRange && stagMeshes < kRTStagMeshMax) {
+					stag.update(b->clip(), b->clipTime);
+					std::shared_ptr<RTMesh> mesh = stag.buildPosedRTMesh();
+					static bool told = false;
+					if (!told) { told = true; std::cout << "Ray tracer stag triangles: " << mesh->prims.size() << std::endl; }
+					if (!mesh->prims.empty()) {
+						job.dynamicPrims.push_back(RTPrim::instance(mesh.get(), b->matrix(), kRTStagColour, 0.0f));
+						job.dynamicMeshes.push_back(std::move(mesh));
+						++stagMeshes;
+						continue;
+					}
+				}
+				addStagPrims(*b, job.dynamicPrims);
+			}
+			job.width = rtW;
+			job.height = rtH;
+			rtReadback.read(job.gPosition, job.gNormal);
+			job.invView = glm::inverse(viewMatrix);
+			job.eye = eye_center;
+			job.lightDir = moonDirection;
+			job.lightIntensity = lightIntensity;
+			job.lanterns = lanternLights;
+			job.lanternColour = lanternColour * lanternIntensity;
+			job.lanternSoftness = lanternSoftness;
+			job.lanternRange = lanternRange;
+			job.fogColor = fogColor;
+			job.fogStart = fogEnabled ? fogEnd * fogStartRatio : 0.0f;
+			job.fogEnd = fogEnabled ? fogEnd : 1.0e9f;
+			job.mistAmount = fogEnabled ? mistAmount : 0.0f;
+			job.mistFalloff = mistFalloff;
+			job.maxDistance = fogEnabled ? fogEnd + kFogCullMargin : 4000.0f;
+			rtJobViewProj = rtVP;
+			rtJobEye = eye_center;
+			rtJobRunning = true;
+			rayTracer.startJob(std::move(job));
+			glBindFramebuffer(GL_FRAMEBUFFER, 0);			// back to the window
+			glViewport(0, 0, fbWidth, fbHeight);
+		}
+		if (ssaoEnabled) {
+			// Ambient occlusion: draw what the window sees into the G-buffer
 			ground.position = glm::vec3(floor(eye_center.x), 0.0f, floor(eye_center.z));
 			ssao.beginGeometry();
 			ground.renderGeometry(vp);
 			pond.renderGeometry(vp, viewMatrix, worldPonds);
-			drawStags(3);
+			drawStags(3, vp);
 			drawProps(models, visibleProps, vp, lightVP, 3, shadow.depthTextureID, moonDirection);
-
-			if (startRayTraceJob) {
-				// Start the next ray traced image with the camera as it is now
-				RTFrame job;
-				job.scene = rtScene;
-				// The stags: real triangles in their current pose for the ones near the camera (skinned on the CPU),
-				// the three ellipsoids for the ones further away, which are mostly fog anyway
-				int stagMeshes = 0;
-				for (StagBehaviour *b : visibleStags) {
-					glm::vec2 d = b->position - glm::vec2(eye_center.x, eye_center.z);
-					if (glm::dot(d, d) < kRTStagMeshRange * kRTStagMeshRange && stagMeshes < kRTStagMeshMax) {
-						stag.update(b->clip(), b->clipTime);
-						std::shared_ptr<RTMesh> mesh = stag.buildPosedRTMesh();
-						static bool told = false;
-						if (!told) { told = true; std::cout << "Ray tracer stag triangles: " << mesh->prims.size() << std::endl; }
-						if (!mesh->prims.empty()) {
-							job.dynamicPrims.push_back(RTPrim::instance(mesh.get(), b->matrix(), kRTStagColour, 0.0f));
-							job.dynamicMeshes.push_back(std::move(mesh));
-							++stagMeshes;
-							continue;
-						}
-					}
-					addStagPrims(*b, job.dynamicPrims);
-				}
-				job.width = (rtFbW + rayTraceDownscale - 1) / rayTraceDownscale;
-				job.height = (rtFbH + rayTraceDownscale - 1) / rayTraceDownscale;
-				rtReadback.ensure(job.width, job.height);
-				rtReadback.read(ssao.gFBO, fbWidth, fbHeight, job.gPosition, job.gNormal);
-				job.invView = glm::inverse(viewMatrix);
-				job.eye = eye_center;
-				job.lightDir = moonDirection;
-				job.lightIntensity = lightIntensity;
-				job.lanterns = lanternLights;
-				job.lanternColour = lanternColour * lanternIntensity;
-				job.lanternSoftness = lanternSoftness;
-				job.lanternRange = lanternRange;
-				job.fogColor = fogColor;
-				job.fogStart = fogEnabled ? fogEnd * fogStartRatio : 0.0f;
-				job.fogEnd = fogEnabled ? fogEnd : 1.0e9f;
-				job.mistAmount = fogEnabled ? mistAmount : 0.0f;
-				job.mistFalloff = mistFalloff;
-				job.maxDistance = fogEnabled ? fogEnd + kFogCullMargin : 4000.0f;
-				rtJobViewProj = vp;
-				rtJobEye = eye_center;
-				rtJobRunning = true;
-				rayTracer.startJob(std::move(job));
-			}
-
-			if (ssaoEnabled) ssao.end(projectionMatrix);
-			else glBindFramebuffer(GL_FRAMEBUFFER, 0);
+			ssao.end(projectionMatrix);
 		}
 		ssao.bindResult();
 
@@ -4180,7 +4211,7 @@ int main(void)
 
 		ground.render(vp, lightVP, shadow.depthTextureID, moonDirection);
 		pond.render(vp, worldPonds, moonDirection, (float)glfwGetTime());
-		drawStags(2);
+		drawStags(2, vp);
 		drawProps(models, visibleProps, vp, lightVP, 2, shadow.depthTextureID, moonDirection);
 
 		// Pass 3: blur the bright parts and draw scene + glow to the window
