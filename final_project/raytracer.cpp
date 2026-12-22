@@ -9,10 +9,11 @@ glm::vec3 rtGroundAlbedo(0.30f, 0.35f, 0.22f);										// replaced by the avera
 
 static const glm::vec3 kRTAmbient(0.09f, 0.105f, 0.16f);							// same as AMBIENT in the shaders
 static const float kMoonAngularRadius = 0.035f;										// the moon as a disc seen from the ground: radius in radians (much bigger than the real moon, so the penumbrae are visible)
-static const int kRTShadowGrid = 6;													// 4 x 4 = 16 shadow rays per ground pixel, one in each cell of the disc
+static const int kRTShadowGrid = 4;													// 4 x 4 = 16 shadow rays per ground pixel, one in each cell of the disc
 static const int kRTMaxDepth = 3;													// recursion limit for reflected rays (lecture: "recursion clipping")
 static const float kRTMinWeight = 0.02f;											// stop when a ray would contribute less than this to the pixel
 static const int kRTReflectionShadowGrid = 2;										// 2 x 2 for a point seen in a reflection
+static const float kRTWaterRimStart = 0.7f;									// how far out (0 = centre, 1 = rim) a pond point has to be for the ground behind it to get a shadow. pond.frag starts fading the water at 0.82; a margin below that covers the filtering
 
 // ---------------------------------------------------------------------------
 // Shapes
@@ -422,6 +423,19 @@ static void rtTraceRow(const RTFrame &f, int y, float *reflection, float *shadow
 			glm::vec3 v = glm::normalize(p - f.eye);
 			glm::vec3 N(0.0f, 1.0f, 0.0f);
 			glm::vec3 R = v - 2.0f * glm::dot(v, N) * N;
+			// The water fades out towards its rim (pond.frag), so the ground can be seen through it there. That ground
+			// pixel looks up its shadow at the point where this same camera ray reaches the ground, so work out the
+			// soft shadow for that point too. gbuffer_pond.frag puts how far out the point is (0 centre, 1 rim) in the
+			// normal's w. It is only needed in the outer part, where the water is see-through.
+			if (f.gNormal[i].w > kRTWaterRimStart && v.y < -0.001f) {
+				float tGround = (kRTGroundY - f.eye.y) / v.y;
+				glm::vec3 below = f.eye + v * tGround;			// the ground point behind the water
+				float belowDist = glm::length(below - f.eye);
+				if (belowDist < f.maxDistance) {
+					shad[0] = rtSoftShadow(f, below + glm::vec3(0.0f, 0.05f, 0.0f), kRTShadowGrid, rng);
+					shad[1] = 1.0f; shad[2] = belowDist;
+				}
+			}
 			glm::vec3 c = rtRadiance(f, { p + N * 0.05f, R }, rng, 1, 1.0f);
 			if (!(std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(c.z))) continue;		// never let a NaN into the texture: it would spread through the bloom
 			c = glm::min(c, glm::vec3(50.0f));
@@ -436,6 +450,40 @@ static void rtTraceRow(const RTFrame &f, int y, float *reflection, float *shadow
 		if (n.y > 0.98f && std::fabs(p.y - kRTGroundY) < 0.2f && dist < f.maxDistance) {
 			float vis = rtSoftShadow(f, p + glm::vec3(0.0f, 0.05f, 0.0f), kRTShadowGrid, rng);
 			shad[0] = vis; shad[1] = 1.0f; shad[2] = dist;
+		}
+	}
+}
+
+// The shadow image is sampled with linear filtering, so a ground pixel next to something that is not ground (the edge
+// of a pond, the foot of a tree) blends in texels with no shadow data. Their coverage drops below 0.5 and the shader
+// falls back to the hard shadow map there. To prevent that, every texel without data that touches texels with data
+// copies their average (alpha = 1 marks it as filled in). Done twice, so the data reaches two texels out.
+static const int kRTShadowFillPasses = 2;
+
+static void rtFillShadowEdges(int width, int height, float *shadow) {
+	std::vector<float> source;
+	for (int pass = 0; pass < kRTShadowFillPasses; ++pass) {
+		source.assign(shadow, shadow + (size_t)width * height * 4);		// read from this copy, so one pass only grows by one texel
+		for (int y = 0; y < height; ++y) {
+			for (int x = 0; x < width; ++x) {
+				size_t i = (size_t)y * width + x;
+				if (source[4 * i + 1] > 0.5f) continue;					// already has data
+				float vis = 0.0f, dist = 0.0f;
+				int count = 0;
+				for (int dy = -1; dy <= 1; ++dy) {
+					for (int dx = -1; dx <= 1; ++dx) {
+						int nx = x + dx, ny = y + dy;
+						if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+						size_t j = (size_t)ny * width + nx;
+						if (source[4 * j + 1] > 0.5f) { vis += source[4 * j]; dist += source[4 * j + 2]; ++count; }
+					}
+				}
+				if (count == 0) continue;
+				shadow[4 * i] = vis / count;
+				shadow[4 * i + 1] = 1.0f;
+				shadow[4 * i + 2] = dist / count;
+				shadow[4 * i + 3] = 1.0f;
+			}
 		}
 	}
 }
@@ -474,8 +522,10 @@ void RayTracer::workerLoop() {
 		int y;
 		while ((y = nextRow.fetch_add(1)) < frame.height)		// smallpt's "schedule(dynamic, 1)": one row at a time
 			rtTraceRow(frame, y, reflection.data(), shadow.data());
-		if (workersBusy.fetch_sub(1) == 1)						// the last one to finish
+		if (workersBusy.fetch_sub(1) == 1) {					// the last one to finish
+			rtFillShadowEdges(frame.width, frame.height, shadow.data());	// every row is done, so this needs no lock
 			finished.store(true, std::memory_order_release);
+		}
 	}
 }
 

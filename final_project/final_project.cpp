@@ -4097,7 +4097,7 @@ int main(void)
 			++rtImages;
 			rtWaterPixels = rtGroundPixels = 0;
 			for (size_t i = 0; i < rayTracer.reflection.size(); i += 4) rtWaterPixels += rayTracer.reflection[i + 3] > 0.5f;
-			for (size_t i = 0; i < rayTracer.shadow.size(); i += 4) rtGroundPixels += rayTracer.shadow[i + 1] > 0.5f;
+			for (size_t i = 0; i < rayTracer.shadow.size(); i += 4) rtGroundPixels += rayTracer.shadow[i + 1] > 0.5f && rayTracer.shadow[i + 3] < 0.5f;
 		}
 		glActiveTexture(GL_TEXTURE6);
 		glBindTexture(GL_TEXTURE_2D, rtReflectionTex);

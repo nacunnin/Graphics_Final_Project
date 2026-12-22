@@ -166,6 +166,7 @@ public:
 	// Output of the last finished job: width x height x 4 floats each.
 	//  reflection: rgb = reflected HDR colour, a = 1 where there is water
 	//  shadow:     r = how much of the moon the ground point sees, g = 1 where the ground was traced, b = distance from the camera
+	//              a = 1 on texels that were filled in from their neighbours (see rtFillShadowEdges), 0 where traced
 	std::vector<float> reflection, shadow;
 	RTFrame frame;							// the job that was started last
 

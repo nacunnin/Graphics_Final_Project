@@ -12,5 +12,7 @@ layout(location = 1) out vec4 gNormal;
 
 void main() {
 	gPosition = vec4((viewMatrix * vec4(worldPosition, 1.0)).xyz, 2.0);
-	gNormal   = vec4(normalize(mat3(viewMatrix) * vec3(0.0, 1.0, 0.0)), 1.0);
+	// w = how far out from the centre this point is (0 centre, 1 rim). The ray tracer uses it to find the part of the
+	// pond where the water fades out, because the ground shows through there.
+	gNormal   = vec4(normalize(mat3(viewMatrix) * vec3(0.0, 1.0, 0.0)), edge);
 }
