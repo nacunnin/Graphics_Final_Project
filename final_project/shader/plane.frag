@@ -95,6 +95,8 @@ float shadowVisibility(vec4 lightSpacePos, float ndl) {
 	return vis / 9.0;
 }
 
+uniform float rtShadowOnly;        // 1 = use the ray traced shadow alone (K key)
+
 vec3 shade(vec3 albedo, vec3 N, vec3 worldPos, vec4 lightSpacePos, float rtVisibility) {
 	vec3 L = lightDirection;                              // parallel moonlight
 	float ndl = max(dot(N, L), 0.0);
@@ -102,7 +104,10 @@ vec3 shade(vec3 albedo, vec3 N, vec3 worldPos, vec4 lightSpacePos, float rtVisib
 	vec3 radiance = lightIntensity;                       // the moon is so far away that its light does not fall off
 	vec3 ambient  = AMBIENT * ambientOcclusion();               // dim cool fill so shadows are not black
 	// Soft shadow from the ray tracer where it has one, else the shadow map
-	float visibility = (rtVisibility >= 0.0) ? rtVisibility : shadowVisibility(lightSpacePos, ndl);
+	// The shadow map has the true outline of the real meshes, the ray tracer has the soft edges but uses simple stand-in
+	// shapes. Taking the darker of the two keeps the real outline and adds the soft edges.
+	float visibility = shadowVisibility(lightSpacePos, ndl);
+	if (rtVisibility >= 0.0) visibility = (rtShadowOnly > 0.5) ? rtVisibility : min(visibility, rtVisibility);
 	vec3 moon     = radiance * ndl * visibility;
 	vec3 lanterns = lanternLight(N, worldPos);            // warm point lights, added to the moonlight
 	return albedo * (ambient + moon + lanterns);          // linear HDR, see writeColour()

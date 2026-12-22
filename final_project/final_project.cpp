@@ -66,9 +66,9 @@ static const glm::vec3 moonDirection = glm::normalize(glm::vec3(0.0f, 0.5f, -1.0
 static glm::vec3 lightIntensity = glm::vec3(0.55f, 0.65f, 1.0f);	// cool moonlight colour, E / Q change the brightness
 
 // Shadow mapping: an orthographic shadow map looking along the moonlight, centred on the camera
-static int shadowMapWidth = 2048;
-static int shadowMapHeight = 2048;
-static const float shadowExtent = 800.0f;		// half-width of the shadow box in world units
+static int shadowMapWidth = 4096;
+static int shadowMapHeight = 4096;
+static const float shadowExtent = 1400.0f;		// half-width of the shadow box in world units. Keep it >= fogEnd, so the edge of the shadows is always hidden by the fog
 static const float lightDistance = 2000.0f;		// how far the shadow camera sits from the camera's ground point
 static const float depthNear = 1.0f;			// DEPTH_NEAR / DEPTH_FAR in the shaders must match these two
 static const float depthFar = 3600.0f;
@@ -77,9 +77,9 @@ static const float depthFar = 3600.0f;
 // fogColor should match the sky texture's horizon colour (use an eyedropper on the PNG).
 // static glm::vec3 fogColor(0.23f, 0.23f, 0.39f);
 static glm::vec3 fogColor(0.23f, 0.21f, 0.33f);
-static float fogEnd = 900.0f;
-static float fogStartRatio = 0.3f;		// the fade starts at fogEnd * fogStartRatio
-static float mistAmount = 0.4f;			// 0 turns the low mist off
+static float fogEnd = 1400.0f;
+static float fogStartRatio = 0.4f;		// the fade starts at fogEnd * fogStartRatio
+static float mistAmount = 0.3f;			// 0 turns the low mist off
 static float mistFalloff = 0.004f;		// larger = thinner mist layer
 static bool fogEnabled = true;
 
@@ -152,7 +152,7 @@ static bool rtLayerValid = false;				// a finished ray traced image exists
 static glm::mat4 rtLayerViewProj(1.0f);			// the camera that the image was traced with
 static glm::vec3 rtLayerEye(0.0f);				// ... and where its eye was
 static GLuint rtReflectionTex = 0, rtShadowTex = 0;
-static bool rtShadowOnly = false;				// K: ground shadows come from the ray tracer alone (soft, but the shape of the stand-ins). Off: darker of ray tracer and shadow map
+static bool rtShadowOnly = true;				// K: with ray tracing on (T), the ground shadows come from the ray tracer alone, so the soft shadows can be seen. Off: darker of the ray tracer and the shadow map
 static bool rtDebugView = false;				// V: show the raw ray traced reflection in the ponds (magenta = no image there)
 static int rtWaterPixels = 0, rtGroundPixels = 0;	// what the last finished image covered, for the title bar
 
@@ -2410,7 +2410,7 @@ static void drawProps(Model *models, const std::vector<PropInstance> &props,
 // when the camera enters a new cell the cells around it are simply generated again.
 // ---------------------------------------------------------------------------
 static const float cellSize = 900.0f;			// world units. Big enough for a very large pond and a clearing
-static const int cellRadius = 2;				// R: cells loaded around the camera in each direction (5 x 5 cells)
+static const int cellRadius = 3;				// R: cells loaded around the camera in each direction (7 x 7 cells)
 												// fogEnd must stay <= (cellRadius - 1) * cellSize, so nothing pops in
 static const uint32_t worldSeed = 1337u;		// change it for a different world
 
@@ -3712,7 +3712,7 @@ static const glm::vec3 kRTPineColour(0.035f, 0.075f, 0.05f);					// albedo: abou
 static const glm::vec3 kRTRockColour(0.22f, 0.22f, 0.24f);
 static const glm::vec3 kRTLanternColour(0.10f, 0.08f, 0.06f);
 static const glm::vec3 kRTStagColour(0.30f, 0.20f, 0.12f);
-static const float kRTStagMeshRange = 1000.0f;			// stags closer than this get their real triangles in the ray tracer
+static const float kRTStagMeshRange = 1400.0f;			// stags closer than this get their real triangles in the ray tracer
 static const int kRTStagMeshMax = 6;					// at most this many (the posing and the BVH take a few milliseconds each)
 
 // ---------------------------------------------------------------------------
