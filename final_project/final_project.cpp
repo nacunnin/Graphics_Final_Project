@@ -147,7 +147,7 @@ static void setAO(GLuint program) {
 // a water point or a ground point glued to its own reflection / shadow while the camera moves.
 // ---------------------------------------------------------------------------
 static bool rayTraceEnabled = true;				// T toggles
-static const float kRTViewMargin = 1.3f;				// the ray traced image sees 1.3x as far out (in tan of the half angle) as the window, in x and y, so a turning camera still finds its shadows and reflections in it. 1 = no margin. Cost: 1.3 x 1.3 = 1.7x the pixels
+static const float kRTViewMargin = 1.5f;				// the ray traced image sees 1.5x as far out (in tan of the half angle) as the window, in x and y, so a turning camera still finds its shadows and reflections in it. 1 = no margin. Cost: 1.3 x 1.3 = 1.7x the pixels
 static int rayTraceDownscale = 4;				// the ray traced images are 1/4 of the window size in each direction. U cycles 2, 4, 8
 static bool rtLayerValid = false;				// a finished ray traced image exists
 static glm::mat4 rtLayerViewProj(1.0f);			// the camera that the image was traced with
